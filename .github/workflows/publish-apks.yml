@@ -1,7 +1,6 @@
 name: Publish Jifeng Suite APKs
 
 on:
-  push:
   workflow_dispatch:
 
 permissions:
