@@ -341,36 +341,29 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                 final Sniffer.Result r = Sniffer.resolve(text);
                 handler.post(new Runnable() {
                     public void run() {
-                        if (r.hits.isEmpty()) {
-                            if (r.m3u8Url != null && r.m3u8Url.length() > 0) {
-                                // 页面只有切片：直接下 m3u8，由引擎合并成可播放的 mp4
-                                setTip("识别到 m3u8 切片，开始下载并合并");
-                                addToQueue(r.m3u8Url, r.finalUrl, "");
-                                input.setText("");
-                                toast("m3u8 已解析，开始下载");
-                                return;
-                            }
+                        Sniffer.Hit best = Sniffer.bestOverall(r);
+                        if (best == null) {
                             setTip("");
                             String reason = r.failReason == null || r.failReason.length() == 0
-                                    ? "没解析到可下载的地址" : r.failReason;
+                                    ? "没解析到可下载的地址（候选是封面、预览或广告时不会自动下载）"
+                                    : r.failReason;
                             showDecodeFailed(reason, r.seedUrl, r);
                             return;
                         }
-                        Sniffer.Hit best = Sniffer.bestHit(r.hits);
-                        if (best == null) {
-                            setTip("");
-                            showDecodeFailed("没解析到可下载的地址", r.seedUrl, r);
-                            return;
-                        }
-                        if ("磁力".equals(best.kind)) {
+                        if ("M3U8".equals(best.kind)) {
+                            // 页面只有切片：直接下 m3u8，由引擎合并成可播放的 mp4
+                            setTip("识别到 m3u8 切片，开始下载并合并");
+                        } else if ("磁力".equals(best.kind)) {
                             setTip("识别到磁力链接，开始下载种子");
                         } else {
                             setTip("解码成功，开始下载");
                         }
                         addToQueue(best.url, best.referer, best.cookie);
                         input.setText("");
-                        toast("磁力".equals(best.kind)
-                                ? "磁力链接已加入队列，正在找源" : (best.kind + " 已解析，开始下载"));
+                        toast("M3U8".equals(best.kind)
+                                ? "m3u8 已解析，开始下载"
+                                : ("磁力".equals(best.kind) ? "磁力链接已加入队列，正在找源"
+                                        : (best.kind + " 已解析，开始下载")));
                     }
                 });
             }
@@ -638,17 +631,11 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                     String th = Thunder.decode(link);
                     if (th != null) link = th;
                     Sniffer.Result r = Sniffer.resolve(link);
-                    if (!r.hits.isEmpty()) {
-                        Sniffer.Hit best = Sniffer.bestHit(r.hits);
-                        if (best != null && best.url.length() > 0) {
-                            jobs.add(new String[]{best.url,
-                                    best.referer == null ? "" : best.referer,
-                                    best.cookie == null ? "" : best.cookie});
-                            continue;
-                        }
-                    }
-                    if (r.m3u8Url != null && r.m3u8Url.length() > 0) {
-                        jobs.add(new String[]{r.m3u8Url, r.finalUrl == null ? "" : r.finalUrl, ""});
+                    Sniffer.Hit best = Sniffer.bestOverall(r);
+                    if (best != null && best.url.length() > 0) {
+                        jobs.add(new String[]{best.url,
+                                best.referer == null ? "" : best.referer,
+                                best.cookie == null ? "" : best.cookie});
                         continue;
                     }
                     fails.add(r.failReason == null || r.failReason.length() == 0

@@ -9,9 +9,11 @@
 2. **网页 / 分享文案解码**：粘贴整段分享文案（例如“看这个视频太搞笑了 7.43 复制打开抖音…https://v.douyin.com/xxx/”），点「超级解码」。应用会：
    - 自动取文本里第一个 http/https 链接，去掉尾部中文与标点；
    - 跟随 301/302/303/307/308 跳转并记录每一跳；
-   - 解析页面里的 `og:video`、`<video src>`、`play_addr/play_addr.url_list`、抖音 `video_id`、快手 `srcNoMark/photoUrl`、微博 `stream_url`、B站 `baseUrl/backupUrl` 等字段；
+   - 解析页面里的 `og:video`、`<video>`/`<source>`、JSON-LD `VideoObject.contentUrl`、结构化 JSON 播放字段、`url_list`/`backupUrl` 数组、抖音 `video_id`、B站 `baseUrl/backupUrl` 等；
+   - 只接受 mp4/m4v/mov/flv/wmv/webm/mkv/avi/3gp/ts/m4s/m3u8 与音频后缀；图片、封面、字幕、网页地址不进候选；
+   - 按来源和 URL 质量加权：结构化字段优先，普通正文裸链只作低分兜底；`playwm`、封面、预览、广告、低清等降权，低于可信阈值宁可返回失败也不下封面/广告；
+   - 多条 m3u8 按来源和清晰度挑选主播放列表，并与 MP4 候选比较，不再固定取页面第一条；
    - 把页面 URL 作为 Referer、页面收集到的 Cookie 一并带到下载请求；
-   - 从多个候选里择优（明确视频类型优先；`playwm`、`sample/preview/thumb/cover/poster/avatar/logo`、`_1.mp4` 等预览/水印候选降权）；
    - 解码成功后直接入队，不弹候选列表。
 
 ## 二、平台支持范围（实测结论，2026-11-20）
