@@ -21,6 +21,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * 纯 Java 下载引擎：多线程 Range 分段 + 断点续传，不依赖 Android，可在桌面 JVM 上测试。
@@ -53,22 +54,50 @@ public class DownloadEngine {
     private static long limStart;
     private static long limBytes;
 
-    /** 令牌桶：累计发放量不允许超过「时长 × 限速」，多出来的部分自己睡觉等。 */
+    /**
+     * 令牌桶：累计发放量不允许超过「时长 × 限速」，多出来的部分自己睡觉等。
+     * 先走全局桶，再走任务自己的桶；两个都设时，实际速度由更小的那个决定。
+     */
+    static void acquire(Task t, long bytes) {
+        long global = speedLimit;
+        if (global > 0) acquireBucket(bytes, global, true, t);
+        long own = t == null ? 0 : t.limit;
+        if (own > 0) acquireBucket(bytes, own, false, t);
+    }
+
+    /** BT 等没有 Task 级限速的调用：只走全局桶。 */
     static void acquire(long bytes) {
-        long limit = speedLimit;
-        if (limit <= 0) return;
+        acquire(null, bytes);
+    }
+
+    private static void acquireBucket(long bytes, long limit, boolean global, Task t) {
         long sleep;
-        synchronized (LIM_LOCK) {
-            long now = System.currentTimeMillis();
-            if (limStart == 0 || now - limStart > 3000) {
-                limStart = now;
-                limBytes = 0;
+        if (global) {
+            synchronized (LIM_LOCK) {
+                long now = System.currentTimeMillis();
+                if (limStart == 0 || now - limStart > 3000) {
+                    limStart = now;
+                    limBytes = 0;
+                }
+                long elapsed = now - limStart;
+                long allowed = elapsed * limit / 1000L;
+                limBytes += bytes;
+                if (limBytes <= allowed) return;
+                sleep = (limBytes - allowed) * 1000L / limit;
             }
-            long elapsed = now - limStart;
-            long allowed = elapsed * limit / 1000L;
-            limBytes += bytes;
-            if (limBytes <= allowed) return;
-            sleep = (limBytes - allowed) * 1000L / limit;
+        } else {
+            synchronized (t) {
+                long now = System.currentTimeMillis();
+                if (t.limitStart == 0 || now - t.limitStart > 3000) {
+                    t.limitStart = now;
+                    t.limitBytes = 0;
+                }
+                long elapsed = now - t.limitStart;
+                long allowed = elapsed * limit / 1000L;
+                t.limitBytes += bytes;
+                if (t.limitBytes <= allowed) return;
+                sleep = (t.limitBytes - allowed) * 1000L / limit;
+            }
         }
         if (sleep > 0) {
             try {
@@ -84,14 +113,26 @@ public class DownloadEngine {
 
     /** 连接复用（动态分段）开关：置 false 只用于对照测试 */
     public static volatile boolean assistEnabled = true;
-    private static final int SEG_RETRY = 3;
-    private static final int MAX_RETRY = 5;
-    private static final int CONNECT_TIMEOUT_MS = 15000;
-    private static final int READ_TIMEOUT_MS = 20000;
+    /**
+     * 不稳定源站的重连预算：
+     * - 单段 12 次；耗尽后按剩余区间二分，新段重新获得预算；
+     * - 只有剩余不足 MIN_SEG 时才真正判失败，避免“网络抖一下就整任务失败”；
+     * - 探测单独走 5 秒短超时，超时不再阻塞主下载。
+     */
+    private static final int SEG_RETRY = 12;
+    private static final int MAX_RETRY = 8;
+    private static final int CONNECT_TIMEOUT_MS = 8000;
+    private static final int READ_TIMEOUT_MS = 12000;
+    private static final int PROBE_CONNECT_TIMEOUT_MS = 3200;
+    private static final int PROBE_READ_TIMEOUT_MS = 4200;
+    private static final int MAX_REDIRECTS = 6;
     private static final long SAVE_INTERVAL_MS = 1500;
     private static final long SAVE_INTERVAL_BYTES = 2L * 1024 * 1024;
     private static final long EXPAND_WARMUP_MS = 1200;
     public static final String SUFFIX = ".jfstate";
+    /** 状态文件上一版备份；主状态损坏时兜底恢复。 */
+    public static final String STATE_BACKUP = ".bak";
+    private static final AtomicLong TASK_SEQ = new AtomicLong();
 
     public static final String MSG_REJECTED_TYPE =
             "这个链接返回的是网页/接口数据，不是文件：可能需要登录、链接已失效或被防盗链拦截";
@@ -170,8 +211,12 @@ public class DownloadEngine {
         public String id;
         public String url;
         public String filename;
+        /** 网页嗅探得到的原标题；只用于起名，和实际文件名分开保存。 */
+        public String title = "";
         public String destDir;
         public String status = "pending";   // pending/preparing/running/paused/done/error/canceled
+        /** 已恢复但并发位已满：保留 paused 断点，等空闲位再续传。 */
+        public volatile boolean queued = false;
         public String error = "";
         public long total = -1;
         public volatile long downloaded;
@@ -180,6 +225,10 @@ public class DownloadEngine {
         public boolean supportsRange;
         public String etag = "";
         public String ua = UA;
+        /** 任务级限速（字节/秒），0 表示不限；与全局 speedLimit 同时生效时取更小值。 */
+        public long limit;
+        private transient long limitStart;
+        private transient long limitBytes;
         public String referer = "";
         public String cookie = "";
         public String contentType = "";
@@ -187,14 +236,28 @@ public class DownloadEngine {
         public String kind = "file";       // file / m3u8
         public String publicUri = "";
         public boolean btMulti;           // 磁力多文件种子：成品是一个目录
+        public long createdAt;           // 添加时间（毫秒），用于详情和稳定排序
         public long finishedAt;          // 完成时间（毫秒）；>0 且状态 done 表示历史记录
-        public long savedAt;             // 状态文件修改时间，用于历史排序
+        public long savedAt;             // 最近一次状态落盘时间，用于历史排序
+        /** 状态文件里的已下载字节；BT 没有 segments，用它承载分片校验后的续传提示。 */
+        public long persistedDone;
+        /** 仅内存字段：在等待队列里的位次（1 开始，0 表示未排队）。 */
+        public volatile int queuePosition;
         public final List<Segment> segments = new ArrayList<>();
         public final Object lock = new Object();
         public volatile boolean stop;
         public volatile int generation;
+        /** 当前 generation 的段工作线程是否已经启动；防止 resume/start 重入后同一段出现两条连接互写。 */
+        public volatile boolean workersAlive;
         public volatile boolean restart;
         public volatile boolean streamSingle;   // 已被播放器挂上，禁止再拆段（保证临时件是从头连续写入的）
+        /** 正在自动重连（界面显示“重连中”），不等于失败。 */
+        public volatile boolean reconnecting;
+        /** 本次任务累计自动重连次数，仅用于诊断。 */
+        public volatile int reconnectCount;
+        /** 失败后自动重试的次数/是否已排程，仅内存状态。 */
+        public volatile int autoRetryCount;
+        public volatile boolean autoRetryPending;
         RandomAccessFile raf;
         long lastBytes;
         long lastTick;
@@ -207,6 +270,10 @@ public class DownloadEngine {
 
         public File stateFile() {
             return new File(destDir, filename + SUFFIX);
+        }
+
+        public File stateBackup() {
+            return new File(destDir, filename + SUFFIX + STATE_BACKUP);
         }
 
         /** 尚未完成的段数（用于界面展示“N 段”）。 */
@@ -268,13 +335,37 @@ public class DownloadEngine {
     }
 
     public Task add(String url, String name, String referer, String cookie) {
+        return add(url, name, referer, cookie, "");
+    }
+
+    /**
+     * 第五个参数是网页嗅探带出来的 UA。某些站点/CDN 会把 UA 和签名绑定，
+     * 下载时必须沿用 WebView 的 UA，否则 403 或拿到试片。
+     */
+    public Task add(String url, String name, String referer, String cookie, String ua) {
         Task t = new Task();
-        t.id = Long.toHexString(System.currentTimeMillis()) + Integer.toHexString(url.hashCode());
+        // 同毫秒内连续添加多个链接时，仅用 timestamp + url.hashCode 可能生成相同 id，
+        // 导致状态文件/队列按 id 查找时串任务；追加进程内单调序号消除碰撞。
+        t.id = Long.toHexString(System.currentTimeMillis())
+                + Long.toHexString(TASK_SEQ.incrementAndGet())
+                + Integer.toHexString(url.hashCode());
         t.url = url;
         t.referer = referer == null ? "" : referer;
         t.cookie = cookie == null ? "" : cookie;
+        t.ua = ua == null || ua.length() == 0 ? UA : ua;
         t.destDir = dir.getAbsolutePath();
         t.filename = safe(name != null ? name : nameFromUrl(url));
+        long now = System.currentTimeMillis();
+        t.createdAt = now;
+        t.savedAt = now;
+        return t;
+    }
+
+    /** 带网页原标题的添加：标题优先于 URL / Content-Disposition，最终落盘名再按真实扩展名补齐。 */
+    public Task addWithTitle(String url, String title, String referer, String cookie, String ua) {
+        Task t = add(url, null, referer, cookie, ua);
+        t.title = FileNameUtil.cleanTitle(title, referer);
+        if (t.title.length() > 0) t.filename = safe(t.title);
         return t;
     }
 
@@ -285,6 +376,9 @@ public class DownloadEngine {
         t.status = "preparing";
         fire(t);
         if ("bt".equals(t.kind)) {
+            // 磁力拿元数据可能耗时几十秒；先落盘让“刚添加就被杀”也有历史记录，
+            // 重启后能凭 done 提示做分片 SHA1 校验续传。
+            save(t);
             Thread th = new Thread(new Runnable() {
                 public void run() {
                     new BtDownloader(DownloadEngine.this, t).run();
@@ -321,7 +415,8 @@ public class DownloadEngine {
             t.status = "done";
             t.downloaded = t.total;
             t.error = "";
-            if (t.stateFile().exists()) t.stateFile().delete();
+            // 同单文件：保留 done 状态，发布失败时可以直接重试保存，不必重新下种子。
+            save(t);
         } else {
             finishArtifact(t);
         }
@@ -330,7 +425,7 @@ public class DownloadEngine {
     }
 
     void btFail(Task t, String msg) {
-        t.downloaded = 0;
+        // 保留已校验通过的字节数，失败后重试才能按分片校验结果跳过这些 piece。
         fail(t, msg);
         save(t);
         fire(t);
@@ -366,8 +461,14 @@ public class DownloadEngine {
                 return;
             }
 
-            String candidate = p.filename != null && p.filename.length() > 0
-                    ? p.filename : nameFromUrl(t.url);
+            String candidate = t.title != null && t.title.length() > 0
+                    ? t.title
+                    : (p.filename != null && p.filename.length() > 0
+                    ? p.filename : nameFromUrl(t.url));
+            String typeExt = extFromContentType(p.contentType);
+            if (extOfName(candidate).length() == 0 && typeExt.length() > 0) {
+                candidate = applyExt(candidate, typeExt);
+            }
             if (rejectedType(p.contentType, candidate)) {
                 t.status = "error";
                 t.error = MSG_REJECTED_TYPE;
@@ -387,6 +488,14 @@ public class DownloadEngine {
                 fire(t);
                 run(t);
                 return;
+            }
+            // 有旧状态但被判不能续传（ETag/总长变化、分段缺失、状态损坏）：
+            // 这是一次“重下”，先清掉旧状态/成品/分片，避免 initMeta 因为旧
+            // 状态还占着名字而生成 “big (7).bin”，把同一个任务拆成两条历史。
+            // 只有状态确实属于当前任务 id 才能删；否则新任务的默认文件名
+            // 恰好撞上另一条旧任务时，会把别人的历史误删。
+            if (stateBelongs(t)) {
+                discardForFresh(t);
             }
             initMeta(t, p);
             save(t);
@@ -453,7 +562,7 @@ public class DownloadEngine {
                 attempts++;
                 if (attempts > 5) {
                     fail(t, "FTP 多次中断，文件没下完（可点继续重试）");
-                    return;
+                    break;
                 }
                 sleepBackoff(attempts);
             } catch (Exception e) {
@@ -462,7 +571,7 @@ public class DownloadEngine {
                 attempts++;
                 if (attempts > 4) {
                     fail(t, friendly(e));
-                    return;
+                    break;
                 }
                 try {
                     sleepBackoff(attempts);
@@ -473,6 +582,12 @@ public class DownloadEngine {
         t.speed = 0;
         if ("canceled".equals(t.status)) {
             t.file().delete();
+            fire(t);
+            if (cb != null) cb.onFinished(t);
+            return;
+        }
+        if ("error".equals(t.status)) {
+            save(t);
             fire(t);
             if (cb != null) cb.onFinished(t);
             return;
@@ -493,16 +608,38 @@ public class DownloadEngine {
         t.status = "error";
         t.error = msg;
         t.stop = true;
+        t.reconnecting = false;
+        // 失败瞬间先落盘：即便服务立刻被杀，重试也能拿到最后的分段进度，不会从头开始。
+        try {
+            if (t.filename != null && t.filename.length() > 0) save(t);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void initMeta(Task t, Probe p) throws IOException {
-        String name = p.filename != null && p.filename.length() > 0
-                ? p.filename : nameFromUrl(t.url);
-        String ext = extOfName(name);
-        if (ext.length() == 0) ext = extFromContentType(p.contentType);
+        String name = t.title != null && t.title.length() > 0
+                ? t.title
+                : (p.filename != null && p.filename.length() > 0 ? p.filename : nameFromUrl(t.url));
+        String nameExt = extOfName(name);
+        String typeExt = extFromContentType(p.contentType);
+        String ext = nameExt;
+        if (ext.length() == 0 || (typeExt.length() > 0 && FileNameUtil.isJunkExt(ext))) {
+            if (typeExt.length() > 0) ext = typeExt;
+        }
         t.ext = ext;
-        t.filename = freeName(applyExt(safe(name), ext));
+        t.filename = freeName(t, FileNameUtil.withExt(safe(name), ext, true));
+        // 断点被判失效（如 ETag 变化）后重新初始化：旧 .pN 必须清掉。
+        // 否则同名段起点会复用上一次写了一半的临时件，合并时长度不符再次失败。
+        deleteAllParts(t, t.filename);
         t.total = p.total;
+        if (p.total > 0) {
+            long usable = dir.getUsableSpace();
+            long reserve = 32L * 1024 * 1024;
+            if (usable > 0 && p.total + reserve > usable) {
+                throw new IOException("not enough space: need "
+                        + (p.total + reserve) + " bytes, usable " + usable);
+            }
+        }
         t.supportsRange = p.ranges && p.total > 0;
         t.etag = p.etag == null ? "" : p.etag;
         t.segments.clear();
@@ -516,17 +653,24 @@ public class DownloadEngine {
 
     private boolean tryResume(Task t, Probe p) {
         File sf = t.stateFile();
-        File df = t.file();
-        if (!sf.exists() || !df.exists()) return false;
+        File bak = t.stateBackup();
+        if (!sf.exists() && !bak.exists()) return false;
         Task s;
         try {
-            s = parse(sf);
+            s = sf.exists() ? parse(sf) : parseOne(bak);
         } catch (Exception e) {
             return false;
         }
         if (s == null || !t.url.equals(s.url)) return false;
-        if (df.exists() && s.total > 0 && df.length() != s.total) return false;
+        // 关键修复：多分段任务的成品文件要等 mergeParts() 才生成，进程被杀/服务重启时
+        // 往往根本不存在；过去这里一票否决，导致明明有 .jfstate 和分段临时件却从头再来。
+        // 现在以状态文件 + 各段临时件为准，不再要求成品文件已存在或长度等于总大小。
         if (p.total > 0 && s.total > 0 && p.total != s.total) return false;
+        // 远端文件可能在暂停期间被替换：长度相同但 ETag 不同，继续按旧断点写会得到
+        // 一份“长度正确、内容错位”的坏文件。强 ETag 不一致时宁可从头发起。
+        if (p.etag != null && p.etag.length() > 0
+                && s.etag != null && s.etag.length() > 0
+                && !p.etag.equals(s.etag)) return false;
         if (s.segments.isEmpty()) return false;
         t.filename = s.filename;
         t.total = s.total;
@@ -539,13 +683,31 @@ public class DownloadEngine {
         t.kind = s.kind;
         t.segments.clear();
         t.segments.addAll(s.segments);
-        // 续传校验：已下载部分对应的段临时件必须还在，否则整段重来。
+        // 续传校验：已下载部分对应的段临时件必须还在，且长度不少于已记字节。
         for (Segment seg : t.segments) {
-            if (seg.done > 0 && !partFile(t, seg).exists()) return false;
+            if (seg.done > 0) {
+                File pf = partFile(t, seg);
+                if (!pf.exists() || pf.length() < seg.done) return false;
+            }
+            // 段被重新切分/上次写多时，临时件可能比 done 长；多余尾巴若留到合并，
+            // 会让最终长度比声明大。续传前统一截到断点位置。
+            File pf = partFile(t, seg);
+            if (pf.exists() && pf.length() != seg.done) {
+                RandomAccessFile rf = null;
+                try {
+                    rf = new RandomAccessFile(pf, "rw");
+                    rf.setLength(seg.done);
+                } catch (Exception e) {
+                    return false;
+                } finally {
+                    try { if (rf != null) rf.close(); } catch (Exception ignored) {}
+                }
+            }
         }
         long sum = 0;
         for (Segment seg : t.segments) sum += seg.done;
         t.downloaded = sum;
+        t.reconnecting = false;
         synchronized (t.lock) {
             try {
                 closeQuiet(t);
@@ -557,8 +719,15 @@ public class DownloadEngine {
     }
 
     private void run(final Task t) {
-        t.generation++;
+        synchronized (t.lock) {
+            // 同一任务只允许一代工作线程。resume/start 在 running 状态被重复调用时，
+            // 过去会出现两条连接写同一个 seg.done，造成字节重复/错位。
+            if (t.workersAlive) return;
+            t.workersAlive = true;
+            t.generation++;
+        }
         final int gen = t.generation;
+        android.util.Log.i("JfRun", "run id=" + t.id + " gen=" + gen + " segs=" + t.segments.size());
         t.stop = false;
         t.status = "running";
         t.speed = 0;
@@ -584,6 +753,7 @@ public class DownloadEngine {
 
     // ---------------------------------------------------------------- 段工作线程
     private void segmentLoop(Task t, Segment seg, int gen) {
+        android.util.Log.i("JfSeg", "start gen=" + gen + " seg=" + seg.start + "-" + seg.end + " done=" + seg.done);
         int attempts = 0;
         int eofRetries = 0;
         RandomAccessFile part = null;
@@ -603,11 +773,6 @@ public class DownloadEngine {
                         "bytes=" + pos + "-" + (seg.end < 0 ? "" : String.valueOf(seg.end)),
                         CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
                 int code = r.code;
-                if (code == 200 && t.supportsRange && t.total > 0) {
-                    t.restart = true;
-                    t.stop = true;
-                    return;
-                }
                 if (code != 200 && code != 206) {
                     if (fatalCode(code)) {
                         fail(t, httpMessage(code));
@@ -615,32 +780,86 @@ public class DownloadEngine {
                     }
                     throw new HttpException(code, httpMessage(code), true);
                 }
+                // 下载途中服务端换了文件：长度或 ETag 与探测时不一致。继续按旧断点写会得到
+                // “长度正确、内容错位”的坏文件，这里直接失败并保留分段，提示用户重新开始。
+                String serverTag = r.etag == null ? "" : r.etag.trim();
+                if (t.etag != null && t.etag.length() > 0 && serverTag.length() > 0
+                        && !t.etag.equals(serverTag)) {
+                    fail(t, "服务器文件已更新（ETag 变化），请删除后重新下载");
+                    return;
+                }
+                long serverTotal = code == 206 ? rangeTotal(r.contentRange) : r.contentLength;
+                if (t.total > 0 && serverTotal > 0 && serverTotal != t.total) {
+                    fail(t, "服务器文件大小已变化（原 " + t.total + " / 现 " + serverTotal
+                            + "），请重新下载");
+                    return;
+                }
                 in = r.body;
+                // 快速探测没拿到大小时，从首个 206/200 响应补学真实大小，进度和完成判断不再靠猜。
+                if (t.total <= 0) {
+                    long learned = code == 206 ? rangeTotal(r.contentRange) : r.contentLength;
+                    if (learned > 0) {
+                        t.total = learned;
+                        if (seg.end < 0) seg.end = learned - 1;
+                        fire(t);
+                    }
+                }
+                // 关键修复：服务器忽略 Range 返回整文件 200 时，不能 resetSingle 从头重下。
+                // 直接把响应体跳过「段起点 + 本段已写字节」，再从当前断点继续写；
+                // 这样既支持“服务器偶尔退化”，也支持不支持 Range 的单流断线续传。
+                if (code == 200) {
+                    long skip = seg.start + seg.done;
+                    if (skip > 0) skipFully(in, skip);
+                } else {
+                    long serverStart = rangeStart(r.contentRange);
+                    if (serverStart >= 0 && serverStart != pos) {
+                        throw new IOException("服务器返回区间起点 " + serverStart
+                                + "，期望 " + pos + "，已断开重连");
+                    }
+                }
                 byte[] buf = new byte[CHUNK];
                 while (!t.stop && gen == t.generation) {
                     long remain = seg.end >= 0 ? seg.end - pos + 1 : Long.MAX_VALUE;
                     int want = (int) Math.min(buf.length, remain);
-                    if (speedLimit > 0) want = (int) Math.min(want, Math.max(4096, speedLimit / 64));
+                    long cap = t.limit;
+                    if (speedLimit > 0 && (cap <= 0 || speedLimit < cap)) cap = speedLimit;
+                    if (cap > 0) want = (int) Math.min(want, Math.max(4096, cap / 64));
                     if (want <= 0) break;
-                    acquire(want);   // 先按本块大小预扣额度，再读
+                    acquire(t, want);   // 先按本块大小预扣额度，再读
                     int n = in.read(buf, 0, want);
                     if (n < 0) break;
+                    if (t.reconnecting) {
+                        t.reconnecting = false;
+                        fire(t);
+                    }
                     synchronized (seg.lock) {
                         if (gen != t.generation || t.stop) return;
+                        // 动态扩段会在他线程里把本段 end 往前收；read 返回后再按新长度钳制，
+                        // 避免把多读的字节写进已经切给右段的区间，导致合并时长度错位。
+                        long room = seg.end >= 0 ? seg.size() - seg.done : n;
+                        if (room <= 0) break;
+                        if (n > room) n = (int) room;
                         part.seek(seg.done);
                         part.write(buf, 0, n);
+                        // 分段临时件在 FUSE/外置存储上 close 后再由另一文件句柄合并，
+                        // 极少数情况下尾部还在写回缓存里，合并会读到错位字节。
+                        // 段尾强制落盘，保证 mergeParts 读到的是完整数据。
+                        if (seg.done + n >= seg.size()) {
+                            try { part.getFD().sync(); } catch (Exception ignored) {}
+                        }
                         seg.done += n;
                         t.downloaded += n;
                     }
                     pos += n;
                 }
-                r.release(true);
+                r.release(code != 200);
                 if (gen != t.generation) return;
                 if (seg.end < 0) {
                     synchronized (seg.lock) {
                         t.total = seg.start + seg.done;
                         seg.end = t.total - 1;
                     }
+                    t.reconnecting = false;
                     return;
                 }
                 if (seg.done >= seg.size()) {
@@ -652,11 +871,13 @@ public class DownloadEngine {
                     seg = next;
                     attempts = 0;
                     eofRetries = 0;
+                    t.reconnecting = false;
                     continue;
                 }
-                // 流提前结束（声明长度 vs 实际字节不符）：重试一次仍截断即判失败并保留断点。
+                // 流提前结束（声明长度 vs 实际字节不符）：允许 4 次短断重连，仍截断才判失败。
                 eofRetries++;
-                if (eofRetries > 1) {
+                markReconnect(t);
+                if (eofRetries > 4) {
                     fail(t, "文件大小与服务器声明不符（实际 " + seg.done + " 字节 / 声明 "
                             + t.total + " 字节），已保留断点可继续");
                     return;
@@ -677,6 +898,7 @@ public class DownloadEngine {
                     fail(t, friendly(e));
                     return;
                 }
+                markReconnect(t);
                 attempts++;
                 if (attempts > SEG_RETRY) {
                     splitOrFail(t, seg);
@@ -731,6 +953,51 @@ public class DownloadEngine {
         });
     }
 
+    /** 标记“正在自动重连”，让界面看到真实状态，而不是只剩 0 B/s。 */
+    private void markReconnect(Task t) {
+        if (!t.reconnecting) {
+            t.reconnecting = true;
+            fire(t);
+        }
+        t.reconnectCount++;
+    }
+
+    /** 跳过已下载前缀（服务器忽略 Range、返回整个文件时使用）。 */
+    private static void skipFully(InputStream in, long bytes) throws IOException {
+        byte[] buf = new byte[8192];
+        long left = bytes;
+        while (left > 0) {
+            int n = in.read(buf, 0, (int) Math.min(buf.length, left));
+            if (n < 0) throw new IOException("服务器返回的数据短于已下载前缀");
+            left -= n;
+        }
+    }
+
+    /** 解析 Content-Range: bytes 123-456/789 里的 123；解析不了返回 -1。 */
+    private static long rangeStart(String contentRange) {
+        if (contentRange == null) return -1;
+        int space = contentRange.indexOf(' ');
+        int dash = contentRange.indexOf('-', space + 1);
+        if (space < 0 || dash < 0) return -1;
+        try {
+            return Long.parseLong(contentRange.substring(space + 1, dash).trim());
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** 解析 Content-Range 里的总大小 789；* 或解析不了返回 -1。 */
+    private static long rangeTotal(String contentRange) {
+        if (contentRange == null) return -1;
+        int slash = contentRange.lastIndexOf('/');
+        if (slash < 0) return -1;
+        try {
+            return Long.parseLong(contentRange.substring(slash + 1).trim());
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     /**
      * 纯函数：把段剩余区间一分为二，左段保留已下载前缀，右段从 0 开始。
      * 测试可见，用于校验二分重分段的区间覆盖与续传计数。
@@ -763,10 +1030,14 @@ public class DownloadEngine {
                 }
             }
             if (big == null) return null;
-            Segment right = splitRange(big);
-            truncatePart(t, big);
-            t.segments.add(right);
-            return right;
+            // 目标段可能正被另一条 worker 写入：锁住段对象再改 end/截断临时件，
+            // 配合 segmentLoop 写回时的二次钳制，避免把两个段的字节写到同一段区间。
+            synchronized (big.lock) {
+                Segment right = splitRange(big);
+                truncatePart(t, big);
+                t.segments.add(right);
+                return right;
+            }
         }
     }
 
@@ -805,7 +1076,9 @@ public class DownloadEngine {
             long now = System.currentTimeMillis();
             long dt = now - t.lastTick;
             if (dt >= 300) {
-                t.speed = Math.max(0, (t.downloaded - t.lastBytes) * 1000.0 / dt);
+                double inst = Math.max(0, (t.downloaded - t.lastBytes) * 1000.0 / dt);
+                // 慢速服务器常常“一批数据 + 一段静默”，瞬时值会闪成 0；做一点平滑，界面更稳。
+                t.speed = t.speed <= 0 ? inst : (t.speed * 0.65 + inst * 0.35);
                 t.lastBytes = t.downloaded;
                 t.lastTick = now;
                 if (now - t.lastSave > SAVE_INTERVAL_MS
@@ -824,7 +1097,9 @@ public class DownloadEngine {
                     || "paused".equals(t.status) || t.stop) break;
         }
         if (gen != t.generation) return;
+        t.workersAlive = false;
         t.speed = 0;
+        t.reconnecting = false;
 
         if (t.restart && "running".equals(t.status)) {
             t.restart = false;
@@ -837,15 +1112,17 @@ public class DownloadEngine {
             if (cb != null) cb.onFinished(t);
             return;
         }
-        if (t.stop || "paused".equals(t.status)) {
-            save(t);
-            fire(t);
-            return;
-        }
+        // fail() 会同时把 stop 置 true；必须先判 error，否则网络类失败会被
+        // 下面的 stop/paused 分支吞掉，服务层收不到 onFinished，自动重试永远不触发。
         if ("error".equals(t.status)) {
             save(t);
             fire(t);
             if (cb != null) cb.onFinished(t);
+            return;
+        }
+        if (t.stop || "paused".equals(t.status)) {
+            save(t);
+            fire(t);
             return;
         }
         if (complete(t)) {
@@ -894,15 +1171,24 @@ public class DownloadEngine {
                 if (sz > bigSize) { big = s; bigSize = sz; }
             }
             if (big == null || bigSize < 2 * MIN_SEG) return;
-            long mid = big.start + big.done + bigSize / 2;
-            Segment right = new Segment(mid, big.end, 0);
-            big.end = mid - 1;
-            t.segments.add(right);
-            ioPool.execute(new Runnable() {
-                public void run() {
-                    segmentLoop(t, right, gen);
-                }
-            });
+            // 必须锁住段对象：目标段可能仍有 worker 在写。切完后立刻把旧临时件截到
+            // 新区间长度，否则 worker 已经写出的尾部会让 mergeParts 的长度核对失败。
+            // worker 写回时也会在 seg.lock 内按新 end 再钳制一次。
+            synchronized (big.lock) {
+                // 选段时读到的 done 可能已经变化，锁内重新计算剩余区间，避免切出 start > end 的空段。
+                long rest = big.size() - big.done;
+                if (rest < 2 * MIN_SEG) return;
+                long mid = big.start + big.done + rest / 2;
+                Segment right = new Segment(mid, big.end, 0);
+                big.end = mid - 1;
+                truncatePart(t, big);
+                t.segments.add(right);
+                ioPool.execute(new Runnable() {
+                    public void run() {
+                        segmentLoop(t, right, gen);
+                    }
+                });
+            }
         }
     }
 
@@ -933,8 +1219,10 @@ public class DownloadEngine {
                 } finally {
                     try { in.close(); } catch (Exception ignored) {}
                 }
-                pf.delete();
+                // debug: keep parts for verification
+                // pf.delete();
             }
+            try { out.getFD().sync(); } catch (Exception ignored) {}
             return true;
         } catch (IOException e) {
             return false;
@@ -946,6 +1234,8 @@ public class DownloadEngine {
     /** 成品校验：文件头判错误页 / 定真实扩展名 / 长度核对。 */
     private void finishArtifact(Task t) {
         File f = t.file();
+        String oldName = t.filename;
+        File oldState = t.stateFile();
         if (!f.exists()) {
             fail(t, "临时文件不存在");
             return;
@@ -957,26 +1247,31 @@ public class DownloadEngine {
                 closeQuiet(t);
             }
             f.delete();
-            if (t.stateFile().exists()) t.stateFile().delete();
+            deleteParts(t, oldName);
             t.status = "error";
             t.error = MSG_ERROR_PAGE;
             t.filename = name;
+            save(t);
             return;
         }
 
         String magicExt = sniffExt(head);
         String ext = t.ext;
-        if (ext.length() == 0) ext = magicExt == null ? "" : magicExt;
+        if (ext.length() == 0 || (magicExt != null && FileNameUtil.isJunkExt(ext))) {
+            if (magicExt != null) ext = magicExt;
+        }
         if (ext.length() == 0) ext = "bin";
         t.ext = ext;
 
         String newName = ensureExt(t.filename, ext);
         if (!newName.equals(t.filename)) {
             File renamed = new File(dir, newName);
+            if (renamed.exists()) {
+                newName = freeName(t, newName);
+                renamed = new File(dir, newName);
+            }
             if (f.renameTo(renamed)) {
-                File oldState = t.stateFile();
                 t.filename = newName;
-                if (oldState.exists()) oldState.delete();
                 f = renamed;
             }
         }
@@ -993,7 +1288,16 @@ public class DownloadEngine {
         t.downloaded = size;
         t.status = "done";
         t.error = "";
-        if (t.stateFile().exists()) t.stateFile().delete();
+        // 成品已经合并、长度校验通过，分片临时件不再需要；保留它们会让大文件
+        // 在下载目录里多占一整份空间。发布失败也能直接用成品重试，不需要分片。
+        deleteParts(t, oldName);
+        // 不要提前删状态：发布到相册/云匣失败时，任务要能凭这条 done 记录
+        // 直接重试发布，而不是重新下载一遍。
+        save(t);
+        if (oldState.exists() && !oldState.equals(t.stateFile())) {
+            oldState.delete();
+            new File(oldState.getAbsolutePath() + STATE_BACKUP).delete();
+        }
     }
 
     private void resetSingle(Task t) {
@@ -1029,6 +1333,7 @@ public class DownloadEngine {
                 Task s = parse(sf);
                 if (s != null) {
                     t.filename = s.filename;
+                    t.title = s.title;
                     t.ext = s.ext;
                     t.kind = s.kind;
                     t.referer = s.referer;
@@ -1044,7 +1349,7 @@ public class DownloadEngine {
         fire(t);
         final M3u8Downloader dl = new M3u8Downloader(fetcher, dir, t, new M3u8Downloader.Listener() {
             public void onProgress(Task task) {
-                save(task);
+                saveThrottled(task);
                 fire(task);
             }
 
@@ -1068,6 +1373,7 @@ public class DownloadEngine {
     /** m3u8 拼接完成后的成品校验（与普通下载同一套规则）。 */
     private void finishM3u8(Task t) {
         File f = t.file();
+        File oldState = t.stateFile();
         if (!f.exists() || f.length() == 0) {
             fail(t, "m3u8 下载失败：没有拿到可播放的分片");
             fire(t);
@@ -1077,24 +1383,42 @@ public class DownloadEngine {
         byte[] head = readHead(f, 64);
         if (looksLikeErrorPage(head)) {
             f.delete();
-            if (t.stateFile().exists()) t.stateFile().delete();
             t.status = "error";
             t.error = MSG_ERROR_PAGE;
+            save(t);
             fire(t);
             if (cb != null) cb.onFinished(t);
             return;
         }
         String magicExt = sniffExt(head);
         String ext = t.ext;
-        if (ext.length() == 0) ext = magicExt == null ? "" : magicExt;
+        if (ext.length() == 0 || (magicExt != null && FileNameUtil.isJunkExt(ext))) {
+            if (magicExt != null) ext = magicExt;
+        }
         if (ext.length() == 0) ext = "bin";
         t.ext = ext;
-        t.filename = ensureExt(t.filename, ext);
+        String newName = ensureExt(t.filename, ext);
+        if (!newName.equals(t.filename)) {
+            File renamed = new File(t.destDir, newName);
+            if (renamed.exists()) {
+                newName = freeName(t, newName);
+                renamed = new File(t.destDir, newName);
+            }
+            if (f.renameTo(renamed)) {
+                t.filename = newName;
+                f = renamed;
+            }
+        }
         t.total = f.length();
         t.downloaded = f.length();
         t.status = "done";
         t.error = "";
-        if (t.stateFile().exists()) t.stateFile().delete();
+        // 保留 done 状态到发布成功；发布失败时任务仍能定位到成品并重试保存。
+        save(t);
+        if (oldState.exists() && !oldState.equals(t.stateFile())) {
+            oldState.delete();
+            new File(oldState.getAbsolutePath() + STATE_BACKUP).delete();
+        }
         fire(t);
         if (cb != null) cb.onFinished(t);
     }
@@ -1112,6 +1436,17 @@ public class DownloadEngine {
         if (!"paused".equals(t.status) && !"error".equals(t.status) && !"running".equals(t.status)) return;
         t.error = "";
         t.stop = false;
+        // 失败/暂停/进程被杀后恢复：先换代释放运行标记，旧线程会在下一次
+        // gen 检查时退出，不会和新线程同时写同一分段。
+        // 强杀恢复时状态可能还是 running；这里先降回 paused，否则 start()
+        // 会因为 status=running 直接 return，界面显示“进行中”但永远 0 B/s。
+        synchronized (t.lock) {
+            if (t.workersAlive) {
+                t.generation++;
+                t.workersAlive = false;
+            }
+        }
+        if ("running".equals(t.status)) t.status = "paused";
         if ("bt".equals(t.kind)) {
             t.status = "pending";
             start(t);
@@ -1125,23 +1460,10 @@ public class DownloadEngine {
             start(t);
             return;
         }
-        synchronized (t.lock) {
-            try {
-                if (t.raf == null) t.raf = new RandomAccessFile(t.file(), "rw");
-            } catch (Exception e) {
-                t.segments.clear();
-                start(t);
-                return;
-            }
-        }
-        if (complete(t)) {
-            t.status = "done";
-            t.downloaded = t.total;
-            fire(t);
-            if (cb != null) cb.onFinished(t);
-            return;
-        }
-        run(t);
+        // 失败后重试不能直接 run(t) 复用内存里的旧 ETag/旧分段：
+        // 远端可能已经换文件，直接跑只会在 segmentLoop 里再失败一次。
+        // 统一回到 start(t) 重新探测，让 tryResume 决定续传还是清空重下。
+        start(t);
     }
 
     public void cancel(Task t) {
@@ -1152,8 +1474,10 @@ public class DownloadEngine {
             closeQuiet(t);
             File f = t.file();
             File s = t.stateFile();
+            File b = t.stateBackup();
             if (f.exists()) f.delete();
             if (s.exists()) s.delete();
+            if (b.exists()) b.delete();
             for (Segment seg : t.segments) {
                 File pf = partFile(t, seg);
                 if (pf.exists()) pf.delete();
@@ -1176,31 +1500,56 @@ public class DownloadEngine {
     }
 
     private Probe probe(Task t) throws IOException {
+        long started = System.currentTimeMillis();
+        Probe p;
+        // 第一优先：Range 0-0 快速拿总大小；只给 3.2 秒连接 / 4.2 秒读。
+        try {
+            p = probeOnce(t, true);
+            if (p != null) return p;
+        } catch (IOException e) {
+            if (isFatalNetwork(e)
+                    || (e instanceof HttpException && !((HttpException) e).retryable)) throw e;
+            // 已经卡了超过 1.2 秒就不再串行等第二次 GET：直接开下，首个分段响应会补齐真实大小。
+            if (System.currentTimeMillis() - started > 1200) return unknownProbe(t);
+        }
+        // 第二优先：Range 被明确拒绝或刚连就失败时，用普通 GET 只读响应头。
+        try {
+            p = probeOnce(t, false);
+            if (p != null) return p;
+        } catch (IOException e) {
+            if (isFatalNetwork(e)
+                    || (e instanceof HttpException && !((HttpException) e).retryable)) throw e;
+        }
+        // 探测失败不等于下载失败：返回未知大小，让任务先跑起来。
+        return unknownProbe(t);
+    }
+
+    private static Probe unknownProbe(Task t) {
+        Probe unknown = new Probe();
+        unknown.filename = nameFromUrl(t.url);
+        return unknown;
+    }
+
+    /**
+     * 单次探测；返回 null 表示服务器明确拒绝 Range（调用方会改普通 GET）。
+     * 探测阶段一律短超时，且不读 body。
+     */
+    private Probe probeOnce(Task t, boolean range) throws IOException {
         Probe p = new Probe();
         Channel.Response r = null;
-        int attempts = 0;
-        while (true) {
-            try {
-                r = Channel.fetch(t.url, t.referer, t.cookie, t.ua, "bytes=0-0",
-                        CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
-                int code = r.code;
-                if (code == 200 || code == 206) break;
-                if (fatalCode(code)) throw new HttpException(code, httpMessage(code), false);
-                attempts++;
-                if (attempts > MAX_RETRY) throw new HttpException(code, httpMessage(code), false);
-                try { sleepBackoff(attempts); } catch (InterruptedException ie) { throw new IOException(ie); }
-                r.release(false);
-                r = null;
-            } catch (IOException e) {
-                if (e instanceof HttpException && !((HttpException) e).retryable) throw e;
-                if (isFatalNetwork(e) || attempts >= MAX_RETRY) throw e;
-                attempts++;
-                try { sleepBackoff(attempts); } catch (InterruptedException ie) { throw new IOException(ie); }
-                if (r != null) { r.release(false); r = null; }
-            }
-        }
         try {
-            if (r.code == 206) {
+            r = Channel.fetch(t.url, t.referer, t.cookie, t.ua,
+                    range ? "bytes=0-0" : null,
+                    PROBE_CONNECT_TIMEOUT_MS, PROBE_READ_TIMEOUT_MS);
+            int code = r.code;
+            if (range && (code == 400 || code == 405 || code == 416 || code == 501)) {
+                return null; // 明确不支持 Range，交给普通 GET 探测
+            }
+            if (code != 200 && code != 206) {
+                if (fatalCode(code)) throw new HttpException(code, httpMessage(code), false);
+                throw new HttpException(code, httpMessage(code), true);
+            }
+            if (code == 206) {
                 p.ranges = true;
                 String cr = r.contentRange;
                 if (cr != null) {
@@ -1213,8 +1562,9 @@ public class DownloadEngine {
                     }
                 }
             } else {
-                String ar = r.acceptRanges;
-                p.ranges = ar != null && ar.trim().equalsIgnoreCase("bytes");
+                // 200 表示服务器忽略了 Range；不再按 Accept-Ranges 盲目拆 16 段，
+                // 避免 16 条连接各自从 0 开始空跑。真实支持 Range 的服务器会回 206。
+                p.ranges = false;
                 p.total = r.contentLength;
             }
             p.contentType = normalizeType(r.contentType);
@@ -1232,6 +1582,12 @@ public class DownloadEngine {
      * 轻量 HTTP 通道：http 走裸 Socket 连接池（Keep-Alive 复用 + TCP_NODELAY），
      * https 回退 HttpURLConnection。probe 不读响应体；段请求读完 body 后按保活策略归还连接。
      */
+    /** 头部值去掉 CR/LF，防止从网页/分享参数带进来的换行拼出额外请求头。 */
+    static String headerSafe(String s) {
+        if (s == null) return "";
+        return s.replace('\r', ' ').replace('\n', ' ');
+    }
+
     static class Channel {
         private static final Object POOL_LOCK = new Object();
         private static final HashMap<String, Deque<Socket>> POOL = new HashMap<>();
@@ -1243,6 +1599,7 @@ public class DownloadEngine {
             String contentRange = "";
             String disposition = "";
             String acceptRanges = "";
+            String location = "";
             long contentLength = -1;
             InputStream body;
             Socket socket;
@@ -1265,10 +1622,35 @@ public class DownloadEngine {
         static Response fetch(String url, String referer, String cookie, String ua, String range,
                               int connectMs, int readMs) throws IOException {
             URL u = new URL(url);
-            if (u.getProtocol().equalsIgnoreCase("https")) {
-                return fetchHttps(u, referer, cookie, ua, range, connectMs, readMs);
+            for (int redirects = 0; redirects <= MAX_REDIRECTS; redirects++) {
+                Response r;
+                if (u.getProtocol().equalsIgnoreCase("https")) {
+                    r = fetchHttps(u, referer, cookie, ua, range, connectMs, readMs);
+                } else {
+                    r = fetchHttp(u, referer, cookie, ua, range, connectMs, readMs);
+                }
+                if (isRedirectCode(r.code) && r.location != null && r.location.length() > 0) {
+                    URL next = new URL(u, r.location);
+                    r.release(false);
+                    if (!"http".equalsIgnoreCase(next.getProtocol())
+                            && !"https".equalsIgnoreCase(next.getProtocol())) {
+                        throw new IOException("重定向到了不支持的协议：" + next.getProtocol());
+                    }
+                    // 跨站重定向不转发 Cookie/Referer，避免私人站点的登录票据被带到第三方 CDN。
+                    if (!next.getHost().equalsIgnoreCase(u.getHost())) {
+                        cookie = "";
+                        referer = "";
+                    }
+                    u = next;
+                    continue;
+                }
+                return r;
             }
-            return fetchHttp(u, referer, cookie, ua, range, connectMs, readMs);
+            throw new IOException("重定向次数过多");
+        }
+
+        private static boolean isRedirectCode(int code) {
+            return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
         }
 
         private static Response fetchHttp(URL u, String referer, String cookie, String ua, String range,
@@ -1282,13 +1664,15 @@ public class DownloadEngine {
             StringBuilder req = new StringBuilder();
             req.append("GET ").append(path).append(" HTTP/1.1\r\n");
             req.append("Host: ").append(host).append(port == 80 ? "" : ":" + port).append("\r\n");
-            req.append("User-Agent: ").append(ua == null || ua.length() == 0 ? UA : ua).append("\r\n");
+            req.append("User-Agent: ").append(headerSafe(ua == null || ua.length() == 0 ? UA : ua)).append("\r\n");
             req.append("Accept: */*\r\n");
             req.append("Accept-Encoding: identity\r\n");
-            if (referer != null && referer.length() > 0) req.append("Referer: ").append(referer).append("\r\n");
-            if (cookie != null && cookie.length() > 0) req.append("Cookie: ").append(cookie).append("\r\n");
-            if (range != null) req.append("Range: ").append(range).append("\r\n");
-            req.append("Connection: keep-alive\r\n\r\n");
+            if (referer != null && referer.length() > 0) req.append("Referer: ").append(headerSafe(referer)).append("\r\n");
+            if (cookie != null && cookie.length() > 0) req.append("Cookie: ").append(headerSafe(cookie)).append("\r\n");
+            if (range != null) req.append("Range: ").append(headerSafe(range)).append("\r\n");
+            // 稳定性优先：不复用裸 Socket。断流/丢包后复用旧连接很容易把上一条响应的
+            // 残余字节带进下一条，表现为“续传后文件内容错位”；16 段并发本身已够快。
+            req.append("Connection: close\r\n\r\n");
             try {
                 s.getOutputStream().write(req.toString().getBytes("ISO-8859-1"));
                 s.getOutputStream().flush();
@@ -1303,6 +1687,8 @@ public class DownloadEngine {
                     throw new IOException("响应状态无法解析: " + statusLine);
                 }
                 String line;
+                boolean chunked = false;
+                boolean keepAlive = true;
                 while ((line = readHeaderLine(bis)) != null && line.length() > 0) {
                     int colon = line.indexOf(':');
                     if (colon <= 0) continue;
@@ -1313,13 +1699,19 @@ public class DownloadEngine {
                     else if ("Content-Range".equalsIgnoreCase(k)) resp.contentRange = v;
                     else if ("Content-Disposition".equalsIgnoreCase(k)) resp.disposition = v;
                     else if ("Accept-Ranges".equalsIgnoreCase(k)) resp.acceptRanges = v;
+                    else if ("Location".equalsIgnoreCase(k)) resp.location = v;
+                    else if ("Connection".equalsIgnoreCase(k)
+                            && v.toLowerCase().contains("close")) keepAlive = false;
+                    else if ("Transfer-Encoding".equalsIgnoreCase(k)
+                            && v.toLowerCase().contains("chunked")) chunked = true;
                     else if ("Content-Length".equalsIgnoreCase(k)) {
                         try { resp.contentLength = Long.parseLong(v); } catch (Exception ignored) {}
                     }
                 }
-                resp.body = bis;
+                resp.body = chunked ? new ChunkedInputStream(bis) : bis;
                 resp.socket = s;
-                resp.pooled = true;
+                // 由于请求固定 Connection: close，裸 Socket 一律不回收。
+                resp.pooled = false;
                 return resp;
             } catch (IOException e) {
                 try { s.close(); } catch (Exception ignored) {}
@@ -1339,18 +1731,95 @@ public class DownloadEngine {
             return new String(line.toByteArray(), "ISO-8859-1");
         }
 
+        /**
+         * HTTP/1.1 chunked 解码。部分 CDN 对大文件不回 Content-Length，
+         * 直接返回 chunked；不解析会把 chunk 长度行当文件内容写进去，表现为下载损坏/断流。
+         */
+        static class ChunkedInputStream extends InputStream {
+            private final InputStream in;
+            private long remaining;
+            private boolean eof;
+
+            ChunkedInputStream(InputStream in) {
+                this.in = in;
+            }
+
+            public int read() throws IOException {
+                byte[] one = new byte[1];
+                int n = read(one, 0, 1);
+                return n < 0 ? -1 : one[0] & 0xff;
+            }
+
+            public int read(byte[] b, int off, int len) throws IOException {
+                if (len == 0) return 0;
+                if (eof) return -1;
+                if (remaining == 0 && !nextChunk()) return -1;
+                int n = in.read(b, off, (int) Math.min(len, remaining));
+                if (n < 0) throw new IOException("chunked 响应提前结束");
+                remaining -= n;
+                if (remaining == 0) consumeCrlf();
+                return n;
+            }
+
+            private boolean nextChunk() throws IOException {
+                String line = readAsciiLine();
+                if (line == null) throw new IOException("chunked 响应缺少块长度");
+                int semi = line.indexOf(';');
+                String sizeText = (semi >= 0 ? line.substring(0, semi) : line).trim();
+                long size;
+                try {
+                    size = Long.parseLong(sizeText, 16);
+                } catch (Exception e) {
+                    throw new IOException("chunked 块长度无法解析: " + line);
+                }
+                if (size == 0) {
+                    // 读完 trailer，保持 keep-alive 连接干净
+                    while (true) {
+                        String trailer = readAsciiLine();
+                        if (trailer == null || trailer.length() == 0) break;
+                    }
+                    eof = true;
+                    return false;
+                }
+                remaining = size;
+                return true;
+            }
+
+            private void consumeCrlf() throws IOException {
+                int b = in.read();
+                if (b == '\n') return;
+                if (b == '\r') {
+                    int n = in.read();
+                    if (n == '\n') return;
+                }
+                throw new IOException("chunked 块结束标记异常");
+            }
+
+            private String readAsciiLine() throws IOException {
+                ByteArrayOutputStream line = new ByteArrayOutputStream();
+                int b;
+                while ((b = in.read()) >= 0) {
+                    if (b == '\n') break;
+                    if (b != '\r') line.write(b);
+                }
+                if (b < 0 && line.size() == 0) return null;
+                return new String(line.toByteArray(), "ISO-8859-1");
+            }
+        }
+
         private static Response fetchHttps(URL u, String referer, String cookie, String ua, String range,
                                            int connectMs, int readMs) throws IOException {
             HttpURLConnection c = (HttpURLConnection) u.openConnection();
-            c.setInstanceFollowRedirects(true);
+            // 重定向统一由 Channel.fetch 处理，http→https 才能安全跟过去。
+            c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(connectMs);
             c.setReadTimeout(readMs);
-            c.setRequestProperty("User-Agent", ua == null || ua.length() == 0 ? UA : ua);
+            c.setRequestProperty("User-Agent", headerSafe(ua == null || ua.length() == 0 ? UA : ua));
             c.setRequestProperty("Accept", "*/*");
             c.setRequestProperty("Accept-Encoding", "identity");
-            if (referer != null && referer.length() > 0) c.setRequestProperty("Referer", referer);
-            if (cookie != null && cookie.length() > 0) c.setRequestProperty("Cookie", cookie);
-            if (range != null) c.setRequestProperty("Range", range);
+            if (referer != null && referer.length() > 0) c.setRequestProperty("Referer", headerSafe(referer));
+            if (cookie != null && cookie.length() > 0) c.setRequestProperty("Cookie", headerSafe(cookie));
+            if (range != null) c.setRequestProperty("Range", headerSafe(range));
             Response resp = new Response();
             resp.code = c.getResponseCode();
             resp.contentType = c.getContentType();
@@ -1358,8 +1827,9 @@ public class DownloadEngine {
             resp.contentRange = c.getHeaderField("Content-Range");
             resp.disposition = c.getHeaderField("Content-Disposition");
             resp.acceptRanges = c.getHeaderField("Accept-Ranges");
+            resp.location = c.getHeaderField("Location");
             resp.contentLength = c.getContentLength();
-            resp.body = c.getInputStream();
+            resp.body = resp.code >= 400 ? c.getErrorStream() : c.getInputStream();
             resp.socket = null;
             resp.pooled = false;
             // 连接不可在裸通道里归还；body 关闭后由 HttpURLConnection 连接池复用。
@@ -1367,8 +1837,14 @@ public class DownloadEngine {
         }
 
         private static Socket borrow(String key, String host, int port, int connectMs) throws IOException {
+            String poolKey = key;
+            try {
+                // 池按远端 IP 存；借用时也换算成 IP，域名链接才能真正命中复用连接。
+                poolKey = java.net.InetAddress.getByName(host).getHostAddress() + ":" + port;
+            } catch (Exception ignored) {
+            }
             synchronized (POOL_LOCK) {
-                Deque<Socket> dq = POOL.get(key);
+                Deque<Socket> dq = POOL.get(poolKey);
                 if (dq != null) {
                     Socket s = dq.pollFirst();
                     if (s != null && !s.isClosed() && s.isConnected()) return s;
@@ -1405,13 +1881,13 @@ public class DownloadEngine {
         c.setInstanceFollowRedirects(true);
         c.setConnectTimeout(CONNECT_TIMEOUT_MS);
         c.setReadTimeout(READ_TIMEOUT_MS);
-        c.setRequestProperty("User-Agent", ua == null || ua.length() == 0 ? UA : ua);
+        c.setRequestProperty("User-Agent", headerSafe(ua == null || ua.length() == 0 ? UA : ua));
         c.setRequestProperty("Accept", "*/*");
         c.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
         c.setRequestProperty("Accept-Encoding", "identity");
-        if (referer != null && referer.length() > 0) c.setRequestProperty("Referer", referer);
-        if (cookie != null && cookie.length() > 0) c.setRequestProperty("Cookie", cookie);
-        if (range != null) c.setRequestProperty("Range", range);
+        if (referer != null && referer.length() > 0) c.setRequestProperty("Referer", headerSafe(referer));
+        if (cookie != null && cookie.length() > 0) c.setRequestProperty("Cookie", headerSafe(cookie));
+        if (range != null) c.setRequestProperty("Range", headerSafe(range));
         return c;
     }
 
@@ -1445,31 +1921,67 @@ public class DownloadEngine {
         String l = ct.toLowerCase().trim();
         int semi = l.indexOf(';');
         if (semi >= 0) l = l.substring(0, semi).trim();
+        if (l.startsWith("image/")) {
+            if (l.equals("image/jpeg") || l.equals("image/jpg")) return "jpg";
+            if (l.equals("image/png")) return "png";
+            if (l.equals("image/gif")) return "gif";
+            if (l.equals("image/webp")) return "webp";
+            if (l.equals("image/svg+xml")) return "svg";
+            if (l.equals("image/heic") || l.equals("image/heif")) return "heic";
+            if (l.equals("image/bmp")) return "bmp";
+            if (l.equals("image/tiff")) return "tiff";
+        }
+        if (l.startsWith("audio/")) {
+            if (l.equals("audio/mp4") || l.equals("audio/x-m4a")) return "m4a";
+            if (l.equals("audio/mpeg") || l.equals("audio/mp3") || l.equals("audio/x-mpeg")) return "mp3";
+            if (l.equals("audio/aac")) return "aac";
+            if (l.equals("audio/opus")) return "opus";
+            if (l.equals("audio/ogg") || l.equals("application/ogg")) return "ogg";
+            if (l.equals("audio/flac") || l.equals("audio/x-flac")) return "flac";
+            if (l.equals("audio/wav") || l.equals("audio/x-wav") || l.equals("audio/wave")) return "wav";
+            if (l.equals("audio/x-ms-wma")) return "wma";
+        }
+        if (l.startsWith("video/")) {
+            if (l.equals("video/mp4")) return "mp4";
+            if (l.equals("video/quicktime")) return "mov";
+            if (l.equals("video/x-flv")) return "flv";
+            if (l.equals("video/mp2t")) return "ts";
+            if (l.equals("video/x-matroska")) return "mkv";
+            if (l.equals("video/webm")) return "webm";
+            if (l.equals("video/x-msvideo")) return "avi";
+            if (l.equals("video/3gpp")) return "3gp";
+            if (l.equals("video/x-ms-wmv") || l.equals("video/x-ms-asf")
+                    || l.equals("application/vnd.ms-asf") || l.equals("application/x-ms-asf")) return "wmv";
+            if (l.equals("application/vnd.apple.mpegurl") || l.equals("application/x-mpegurl")
+                    || l.equals("audio/mpegurl") || l.equals("audio/x-mpegurl")) return "m3u8";
+        }
         switch (l) {
-            case "video/mp4": return "mp4";
-            case "audio/mp4": return "m4a";
-            case "video/quicktime": return "mov";
-            case "video/x-flv": return "flv";
-            case "audio/mpeg":
-            case "audio/mp3":
-            case "audio/x-mpeg": return "mp3";
             case "application/pdf": return "pdf";
             case "application/zip":
             case "application/x-zip-compressed": return "zip";
-            case "video/mp2t": return "ts";
-            case "video/x-matroska": return "mkv";
-            case "audio/x-flac":
-            case "audio/flac": return "flac";
             case "application/x-rar-compressed": return "rar";
             case "application/x-7z-compressed": return "7z";
-            case "audio/ogg":
-            case "application/ogg": return "ogg";
-            case "video/x-msvideo": return "avi";
-            case "video/x-ms-wmv":
-            case "video/x-ms-asf":
-            case "application/vnd.ms-asf":
-            case "application/x-ms-asf": return "wmv";
-            case "audio/x-ms-wma": return "wma";
+            case "application/x-tar": return "tar";
+            case "application/gzip":
+            case "application/x-gzip": return "gz";
+            case "application/x-bzip2": return "bz2";
+            case "application/x-xz": return "xz";
+            case "application/epub+zip": return "epub";
+            case "application/vnd.android.package-archive": return "apk";
+            case "application/msword": return "doc";
+            case "application/vnd.openxmlformats-officedocument.wordprocessingml.document": return "docx";
+            case "application/vnd.ms-excel": return "xls";
+            case "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": return "xlsx";
+            case "application/vnd.ms-powerpoint": return "ppt";
+            case "application/vnd.openxmlformats-officedocument.presentationml.presentation": return "pptx";
+            case "application/json": return "json";
+            case "application/xml": return "xml";
+            case "text/html": return "html";
+            case "text/plain": return "txt";
+            case "text/csv": return "csv";
+            case "application/x-subrip":
+            case "text/srt": return "srt";
+            case "application/vnd.apple.mpegurl": return "m3u8";
             default: return "";
         }
     }
@@ -1543,27 +2055,15 @@ public class DownloadEngine {
     }
 
     static String extOfName(String name) {
-        if (name == null) return "";
-        int dot = name.lastIndexOf('.');
-        if (dot <= 0) return "";
-        return name.substring(dot + 1).toLowerCase();
+        return FileNameUtil.extOf(name);
     }
 
     static String applyExt(String name, String ext) {
-        if (ext == null || ext.length() == 0) return name;
-        if (extOfName(name).length() > 0) return name;
-        return name + "." + ext;
+        return FileNameUtil.applyExt(name, ext);
     }
 
     private static String ensureExt(String name, String ext) {
-        if (ext == null || ext.length() == 0) return name;
-        String cur = extOfName(name);
-        if (cur.equals(ext)) return name;
-        if (cur.length() > 0 && !cur.equals("txt") && !cur.equals("bin") && !cur.equals("html")
-                && !cur.equals("htm") && !cur.equals("php")) return name;
-        int dot = name.lastIndexOf('.');
-        String base = dot > 0 ? name.substring(0, dot) : name;
-        return base + "." + ext;
+        return FileNameUtil.ensureExt(name, ext);
     }
 
     private static String normalizeType(String ct) {
@@ -1573,56 +2073,112 @@ public class DownloadEngine {
     }
 
     private static String nameFromDisposition(String cd) {
-        if (cd == null) return "";
-        try {
-            String lower = cd.toLowerCase();
-            int i = lower.indexOf("filename*=");
-            if (i >= 0) {
-                String v = cd.substring(i + 9).trim();
-                int semi = v.indexOf(';');
-                if (semi >= 0) v = v.substring(0, semi);
-                v = v.replace("\"", "").trim();
-                if (v.contains("''")) v = v.substring(v.indexOf("''") + 2);
-                return safe(URLDecoder.decode(v, "UTF-8"));
-            }
-            i = lower.indexOf("filename=");
-            if (i >= 0) {
-                String v = cd.substring(i + 9).trim();
-                int semi = v.indexOf(';');
-                if (semi >= 0) v = v.substring(0, semi);
-                v = v.replace("\"", "").trim();
-                return safe(v);
-            }
-        } catch (Exception ignored) {
-        }
-        return "";
+        return FileNameUtil.fromDisposition(cd);
     }
 
     public static String nameFromUrl(String url) {
-        try {
-            String path = new URL(url).getPath();
-            String base = path.substring(path.lastIndexOf('/') + 1);
-            base = URLDecoder.decode(base, "UTF-8");
-            return safe(base.length() > 0 ? base : "download");
-        } catch (Exception e) {
-            return "download";
-        }
+        return FileNameUtil.fromUrl(url);
     }
 
     public static String safe(String name) {
-        if (name == null) return "download";
-        String s = name.trim().replaceAll("[\\\\/:*?\"<>|\\r\\n\\t]", "_").replaceAll("\\s+", " ");
-        if (s.length() == 0 || s.equals(".") || s.equals("..")) s = "download";
-        if (s.length() > 120) {
-            int dot = s.lastIndexOf('.');
-            s = dot > 0 ? s.substring(0, Math.min(dot, 100)) + s.substring(dot) : s.substring(0, 100);
-        }
-        return s;
+        return FileNameUtil.clean(name);
     }
 
     /** 段临时件：<文件名>.p<段起始偏移>，续传按偏移匹配。 */
     private File partFile(Task t, Segment seg) {
         return new File(t.destDir, t.filename + ".p" + seg.start);
+    }
+
+    /**
+     * 合并完成且成品校验通过后，分片临时件已经没有价值；旧版这里留着调试，
+     * 导致大文件下载会额外占一整份磁盘。按当前文件名/旧文件名分别清理，避免改名后漏删。
+     */
+    private void deleteParts(Task t, String baseName) {
+        if (t == null || baseName == null || baseName.length() == 0) return;
+        // Windows 上空闲文件句柄释放有延迟；Android 上 unlink 通常立即成功。
+        // 两轮清理保证测试台和真机都不会因为时机关闭漏掉分片。
+        for (int round = 0; round < 2; round++) {
+            boolean remaining = false;
+            for (Segment s : t.segments) {
+                File pf = new File(t.destDir, baseName + ".p" + s.start);
+                try {
+                    if (pf.exists()) {
+                        if (!pf.delete()) remaining = true;
+                    }
+                } catch (Exception ignored) {
+                    remaining = true;
+                }
+            }
+            if (!remaining) return;
+            try {
+                Thread.sleep(40);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
+    /** 当前默认文件名下的状态是否真的属于这个任务（同 id），防止误删别人的断点。 */
+    private boolean stateBelongs(Task t) {
+        if (t == null || t.id == null) return false;
+        File[] candidates = new File[]{t.stateFile(), t.stateBackup()};
+        for (File f : candidates) {
+            if (f == null || !f.exists()) continue;
+            try {
+                Task s = parse(f);
+                if (s != null && t.id.equals(s.id)) return true;
+            } catch (Exception ignored) {}
+        }
+        return false;
+    }
+
+    /** 同一任务确定要重下时，清掉旧状态/成品/分片，保留文件名和 id。 */
+    private void discardForFresh(Task t) {
+        synchronized (t.lock) {
+            closeQuiet(t);
+            try {
+                File f = t.file();
+                if (f.exists()) f.delete();
+            } catch (Exception ignored) {}
+            try {
+                File s = t.stateFile();
+                if (s.exists()) s.delete();
+            } catch (Exception ignored) {}
+            try {
+                File b = t.stateBackup();
+                if (b.exists()) b.delete();
+            } catch (Exception ignored) {}
+            deleteAllParts(t, t.filename);
+            t.segments.clear();
+            t.downloaded = 0;
+            t.publicUri = null;
+            t.error = "";
+        }
+    }
+
+    /** 删除某个成品名下所有数字后缀分片（不依赖当前 segments 是否还保留旧布局）。 */
+    private void deleteAllParts(Task t, String baseName) {        if (t == null || baseName == null || baseName.length() == 0) return;
+        deleteParts(t, baseName);
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        String prefix = baseName + ".p";
+        for (File f : files) {
+            String n = f.getName();
+            if (!n.startsWith(prefix)) continue;
+            String tail = n.substring(prefix.length());
+            if (tail.length() == 0) continue;
+            boolean digits = true;
+            for (int i = 0; i < tail.length(); i++) {
+                if (tail.charAt(i) < '0' || tail.charAt(i) > '9') {
+                    digits = false;
+                    break;
+                }
+            }
+            if (digits) {
+                try { f.delete(); } catch (Exception ignored) {}
+            }
+        }
     }
 
     /** 自适应段数：不支持 Range → 1；小文件（<2MB）单流；其余按容量起步，上限 cap。 */
@@ -1636,7 +2192,8 @@ public class DownloadEngine {
         int n;
         if (total < 2L * 1024 * 1024) n = 1;
         else if (total < 8L * 1024 * 1024) n = 4;
-        else n = MAX_SEGMENTS;   // ≥8MB 直接 16 路；实测 8MB/12/16 路为 3.94s/2.53s/2.17s（限速 320KB/s 单连接）
+        else n = MAX_SEGMENTS;   // ≥8MB 起步 16 路，但仍受用户设置 cap 限制
+        if (n > c) n = c;
         return Math.max(1, Math.min(n, (int) Math.max(1, total / MIN_SEG)));
     }
 
@@ -1657,24 +2214,30 @@ public class DownloadEngine {
     }
 
     private String freeName(String name) {
-        return freeName(dir, name);
+        return FileNameUtil.unique(dir, name, null, SUFFIX);
+    }
+
+    /**
+     * 初始化元数据时给任务选名：允许复用该任务自己的状态文件，
+     * 否则“暂停一个还没开始的任务再继续”会被自己的 .jfstate 挤成“文件 (1).bin”。
+     */
+    private String freeName(Task t, String name) {
+        File ownState = t.stateFile();
+        // 只有状态文件确实属于当前任务（同 id）时才允许复用这个名字；
+        // 否则两个不同链接都叫 big.bin 时，新任务会把旧任务的成品/断点状态覆盖掉。
+        boolean own = false;
+        if (ownState.exists()) {
+            try {
+                Task existing = parse(ownState);
+                own = existing != null && t.id != null && t.id.equals(existing.id);
+            } catch (Exception ignored) {
+            }
+        }
+        return FileNameUtil.unique(dir, name, own ? ownState : null, SUFFIX);
     }
 
     static String freeName(File dir, String name) {
-        String base = name;
-        String ext = "";
-        int dot = name.lastIndexOf('.');
-        if (dot > 0) {
-            base = name.substring(0, dot);
-            ext = name.substring(dot);
-        }
-        String candidate = name;
-        int i = 1;
-        while (new File(dir, candidate).exists() || new File(dir, candidate + SUFFIX).exists()) {
-            candidate = base + " (" + i + ")" + ext;
-            i++;
-        }
-        return candidate;
+        return FileNameUtil.unique(dir, name, null, SUFFIX);
     }
 
     // ---------------------------------------------------------------- 状态持久化
@@ -1684,20 +2247,36 @@ public class DownloadEngine {
         }
     }
 
+    /** 切片任务分段完成很密，按时间和字节双重阈值落盘，避免频繁重写状态文件。 */
+    private void saveThrottled(Task t) {
+        long now = System.currentTimeMillis();
+        if (now - t.lastSave <= SAVE_INTERVAL_MS
+                && t.downloaded - t.lastSaveBytes <= SAVE_INTERVAL_BYTES) {
+            return;
+        }
+        t.lastSave = now;
+        t.lastSaveBytes = t.downloaded;
+        save(t);
+    }
+
     private void writeState(Task t) {
         StringBuilder sb = new StringBuilder();
         sb.append("id=").append(enc(t.id)).append('\n');
         sb.append("url=").append(enc(t.url)).append('\n');
         sb.append("file=").append(enc(t.filename)).append('\n');
+        sb.append("title=").append(enc(t.title == null ? "" : t.title)).append('\n');
         sb.append("total=").append(t.total).append('\n');
         sb.append("ranges=").append(t.supportsRange ? 1 : 0).append('\n');
         sb.append("etag=").append(enc(t.etag)).append('\n');
         sb.append("referer=").append(enc(t.referer)).append('\n');
         sb.append("cookie=").append(enc(t.cookie)).append('\n');
+        sb.append("ua=").append(enc(t.ua)).append('\n');
+        sb.append("limit=").append(t.limit).append('\n');
         sb.append("contentType=").append(enc(t.contentType)).append('\n');
         sb.append("ext=").append(enc(t.ext)).append('\n');
         sb.append("kind=").append(enc(t.kind)).append('\n');
         sb.append("status=").append(enc(t.status)).append('\n');
+        sb.append("err=").append(enc(t.error == null ? "" : t.error)).append('\n');
         sb.append("segs=");
         for (int i = 0; i < t.segments.size(); i++) {
             Segment s = t.segments.get(i);
@@ -1708,24 +2287,78 @@ public class DownloadEngine {
         sb.append("done=").append(t.downloaded).append('\n');
         sb.append("uri=").append(enc(t.publicUri)).append('\n');
         sb.append("when=").append(t.finishedAt).append('\n');
+        sb.append("created=").append(t.createdAt).append('\n');
         sb.append("multi=").append(t.btMulti ? 1 : 0).append('\n');
         File tmp = new File(t.destDir, t.filename + SUFFIX + ".tmp");
         FileOutputStream out = null;
+        boolean promoted = false;
         try {
+            byte[] data = sb.toString().getBytes("UTF-8");
             out = new FileOutputStream(tmp);
-            out.write(sb.toString().getBytes("UTF-8"));
+            out.write(data);
             out.flush();
+            // 状态文件必须落到存储介质再改名，否则突然断电/进程被杀时可能得到 0 字节状态。
+            try { out.getFD().sync(); } catch (Exception ignored) {}
             out.close();
             out = null;
-            if (t.stateFile().exists()) t.stateFile().delete();
-            tmp.renameTo(t.stateFile());
+            File state = t.stateFile();
+            File bak = t.stateBackup();
+            // 先把旧状态改名为 .bak，再让新状态顶上；任何一步失败都能用 .bak 恢复。
+            // 旧实现先 delete 再 rename，rename 失败时会短暂无状态，进程恰好被杀就丢任务。
+            if (bak.exists()) bak.delete();
+            boolean movedOld = !state.exists() || state.renameTo(bak);
+            promoted = tmp.renameTo(state);
+            if (!promoted) {
+                // rename 不可用（个别 FUSE/外置存储）：直接写主状态，旧内容仍留在 .bak。
+                FileOutputStream direct = null;
+                try {
+                    direct = new FileOutputStream(state);
+                    direct.write(data);
+                    direct.flush();
+                    try { direct.getFD().sync(); } catch (Exception ignored) {}
+                    promoted = true;
+                } finally {
+                    try { if (direct != null) direct.close(); } catch (Exception ignored) {}
+                }
+            }
+            if (!promoted && movedOld && bak.exists()) {
+                // 主状态没写成，至少把上一版还回去，避免任务从列表消失。
+                if (state.exists()) state.delete();
+                bak.renameTo(state);
+            }
+            if (promoted) {
+                // .bak 必须跟随最新状态，而不是永远慢一代：发布成功后 uri 只写在最新状态里，
+                // 若备份停留在上一代，主状态损坏恢复后会被误判为“未保存成品”而丢任务。
+                try { copyFile(state, bak); } catch (Exception ignored) {}
+            }
+            t.savedAt = System.currentTimeMillis();
         } catch (Exception ignored) {
         } finally {
             try {
                 if (out != null) out.close();
             } catch (Exception ignored) {
             }
-            if (tmp.exists()) tmp.delete();
+            if (promoted && tmp.exists()) tmp.delete();
+        }
+    }
+
+    /**
+     * 只在状态改名成功、新状态还没来得及顶上时，目录里会留下孤零零的 .jfstate.bak。
+     * 扫描一次把缺失的主状态补回来；正常有主状态时不动，避免旧备份覆盖新进度。
+     */
+    private void recoverBackupOnly() {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            String name = f.getName();
+            if (!name.endsWith(SUFFIX + STATE_BACKUP)) continue;
+            String stateName = name.substring(0, name.length() - STATE_BACKUP.length());
+            File state = new File(dir, stateName);
+            if (state.exists()) continue;
+            try {
+                copyFile(f, state);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -1734,6 +2367,7 @@ public class DownloadEngine {
      * 历史记录按最后修改时间倒序，新的在前。
      */
     public List<Task> loadAll() {
+        recoverBackupOnly();
         List<Task> list = new ArrayList<>();
         File[] files = dir.listFiles();
         if (files == null) return list;
@@ -1741,9 +2375,46 @@ public class DownloadEngine {
             if (!f.getName().endsWith(SUFFIX)) continue;
             try {
                 Task t = parse(f);
-                if (t == null || t.segments.isEmpty()) continue;
-                // 已完成的历史记录必须能定位到成品，否则只是一条空壳
-                if ("done".equals(t.status) && (t.publicUri == null || t.publicUri.length() == 0)) continue;
+                // BT 任务不做 HTTP 分段；失败任务可能在拿到长度前就报错（segments 为空），
+                // 这两类别都要保留历史，其它协议的空分段才是坏记录。
+                if (t == null || (t.segments.isEmpty() && !"bt".equals(t.kind)
+                        && !"error".equals(t.status) && !"canceled".equals(t.status))) continue;
+                // 3.30 及更早版本完成下载后会把分段临时件留在私有目录；升级后第一次扫描
+                // 历史记录时顺手清掉，避免旧任务继续占一份与成品等大的磁盘。
+                if ("done".equals(t.status)) deleteParts(t, t.filename);
+                // 已完成但还没有发布 URI：可能是上传到相册/云匣失败，或进程恰好在发布中途被杀。
+                // 只要成品还在，就保留为可重试保存的状态，不要静默丢掉整条记录。
+                if ("done".equals(t.status) && (t.publicUri == null || t.publicUri.length() == 0)) {
+                    File artifact = t.file();
+                    if (!artifact.exists() || (!artifact.isDirectory() && artifact.length() == 0)) continue;
+                    t.status = "error";
+                    t.error = "成品已下载但尚未保存，点「继续」重试保存";
+                    save(t);
+                }
+                // 保存过程中进程被杀：publicUri 已经写回就说明发布成功；没有写回则
+                // 成品通常还在私有目录，转成“重试保存”而不是让任务永远停在 preparing。
+                if ("preparing".equals(t.status)) {
+                    if (t.publicUri != null && t.publicUri.length() > 0) {
+                        t.status = "done";
+                        t.error = "";
+                        save(t);
+                    } else {
+                        File artifact = t.file();
+                        if (artifact.exists() && (artifact.isDirectory() || artifact.length() > 0)) {
+                            t.status = "error";
+                            t.error = "成品已下载但尚未保存，点「继续」重试保存";
+                        } else if (!t.segments.isEmpty()) {
+                            // 初始化到一半被强杀：分段进度还在，转成 paused 让用户点继续，
+                            // 不能永远停在 preparing（服务重启并不会自动 resume 这个状态）。
+                            t.status = "paused";
+                            t.error = "上次初始化中断，点「继续」可接着下载";
+                        } else {
+                            t.status = "error";
+                            t.error = "上次初始化中断，请重新添加链接或点「继续」重试";
+                        }
+                        save(t);
+                    }
+                }
                 list.add(t);
             } catch (Exception ignored) {
             }
@@ -1754,7 +2425,35 @@ public class DownloadEngine {
                 return a.savedAt < b.savedAt ? 1 : -1;
             }
         });
+        cleanupOrphanParts(list);
         return list;
+    }
+
+    /**
+     * 没有对应任务的 .p 分段文件是历史残留（例如 3.30 发布成功后删了状态却留下分片），
+     * 启动扫描时清掉；仍被 paused/running 任务引用的分片不能动。
+     */
+    private void cleanupOrphanParts(List<Task> tasks) {
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            String name = f.getName();
+            int cut = name.lastIndexOf(".p");
+            if (cut <= 0 || cut + 2 >= name.length()) continue;
+            String tail = name.substring(cut + 2);
+            if (!tail.matches("\\d+")) continue;
+            String base = name.substring(0, cut);
+            boolean known = false;
+            for (Task t : tasks) {
+                if (base.equals(t.filename)) { known = true; break; }
+            }
+            if (!known) {
+                try {
+                    f.delete();
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     /** 已完成历史只留最近 keep 条，更早的状态文件直接清掉（不动已保存的成品）。 */
@@ -1766,7 +2465,10 @@ public class DownloadEngine {
             if (!f.getName().endsWith(SUFFIX)) continue;
             try {
                 Task t = parse(f);
-                if (t != null && "done".equals(t.status)) done.add(f);
+                if (t != null && "done".equals(t.status)) {
+                    deleteParts(t, t.filename);
+                    done.add(f);
+                }
             } catch (Exception ignored) {
             }
         }
@@ -1781,12 +2483,38 @@ public class DownloadEngine {
         for (int i = keep; i < done.size(); i++) {
             try {
                 done.get(i).delete();
+                new File(done.get(i).getAbsolutePath() + STATE_BACKUP).delete();
             } catch (Exception ignored) {
             }
         }
     }
 
     private Task parse(File f) throws Exception {
+        File bak = new File(f.getAbsolutePath() + STATE_BACKUP);
+        Exception first = null;
+        try {
+            Task t = parseOne(f);
+            if (t != null) return t;
+        } catch (Exception e) {
+            first = e;
+        }
+        // 主状态截断/损坏（突然断电最常见）时，用上一版 .bak 兜底，并回写主状态，
+        // 避免下一次 save 又把唯一可用的备份覆盖掉。
+        if (bak.exists()) {
+            Task t = parseOne(bak);
+            if (t != null) {
+                try {
+                    copyFile(bak, f);
+                } catch (Exception ignored) {
+                }
+                return t;
+            }
+        }
+        if (first != null) throw first;
+        return null;
+    }
+
+    private Task parseOne(File f) throws Exception {
         String text = readText(f);
         Task t = new Task();
         t.destDir = dir.getAbsolutePath();
@@ -1800,33 +2528,61 @@ public class DownloadEngine {
             if ("id".equals(k)) t.id = dec(v);
             else if ("url".equals(k)) t.url = dec(v);
             else if ("file".equals(k)) t.filename = dec(v);
+            else if ("title".equals(k)) t.title = dec(v);
             else if ("total".equals(k)) t.total = Long.parseLong(v.trim());
             else if ("ranges".equals(k)) t.supportsRange = "1".equals(v.trim());
             else if ("etag".equals(k)) t.etag = dec(v);
             else if ("referer".equals(k)) t.referer = dec(v);
             else if ("cookie".equals(k)) t.cookie = dec(v);
+            else if ("ua".equals(k)) {
+                String ua = dec(v);
+                if (ua.length() > 0) t.ua = ua;
+            }
+            else if ("limit".equals(k)) t.limit = Math.max(0, Long.parseLong(v.trim()));
             else if ("contentType".equals(k)) t.contentType = dec(v);
             else if ("ext".equals(k)) t.ext = dec(v);
             else if ("kind".equals(k)) t.kind = dec(v);
             else if ("uri".equals(k)) t.publicUri = dec(v);
+            else if ("done".equals(k)) t.persistedDone = Long.parseLong(v.trim());
             else if ("when".equals(k)) t.finishedAt = Long.parseLong(v.trim());
+            else if ("created".equals(k)) t.createdAt = Long.parseLong(v.trim());
             else if ("multi".equals(k)) t.btMulti = "1".equals(v.trim());
             else if ("status".equals(k)) {
                 String st = dec(v);
                 if (st.length() > 0) t.status = st;
-            }
+            } else if ("err".equals(k)) t.error = dec(v);
             else if ("segs".equals(k)) {
                 for (String part : v.split(";")) {
                     if (part.trim().length() == 0) continue;
                     String[] a = part.split(",");
-                    t.segments.add(new Segment(Long.parseLong(a[0]), Long.parseLong(a[1]), Long.parseLong(a[2])));
+                    if (a.length < 3) throw new Exception("分段状态字段不完整");
+                    long start = Long.parseLong(a[0].trim());
+                    long end = Long.parseLong(a[1].trim());
+                    long done = Long.parseLong(a[2].trim());
+                    long size = end < 0 ? -1 : end - start + 1;
+                    if (start < 0 || (end >= 0 && end < start) || done < 0
+                            || (size >= 0 && done > size)) {
+                        throw new Exception("分段状态越界");
+                    }
+                    t.segments.add(new Segment(start, end, done));
                 }
             }
         }
-        if (t.filename == null || t.url == null || t.segments.isEmpty()) return null;
+        if (t.filename == null || t.url == null) return null;
+        if (t.segments.isEmpty() && !"bt".equals(t.kind)
+                && !"error".equals(t.status) && !"canceled".equals(t.status)
+                && !"preparing".equals(t.status)) return null;
         long sum = 0;
         for (Segment s : t.segments) sum += s.done;
-        t.downloaded = sum;
+        if (t.total > 0 && sum > t.total) return null;
+        // BT 的进度不在 segments 里，而是靠整片 SHA1 校验后的 done 字段恢复；
+        // 没有它，重启后只能从 idx=0 重新请求。
+        if ("bt".equals(t.kind) && t.segments.isEmpty()) {
+            t.downloaded = Math.max(0, Math.min(t.persistedDone,
+                    t.total > 0 ? t.total : t.persistedDone));
+        } else {
+            t.downloaded = sum;
+        }
         t.savedAt = f.lastModified();
         return t;
     }
@@ -1844,6 +2600,22 @@ public class DownloadEngine {
             return new String(b, "UTF-8");
         } finally {
             in.close();
+        }
+    }
+
+    /** 小状态文件整文件复制；用于 .bak 回写，不用于大文件。 */
+    private static void copyFile(File src, File dst) throws IOException {
+        java.io.FileInputStream in = new java.io.FileInputStream(src);
+        java.io.FileOutputStream out = new java.io.FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+            try { out.getFD().sync(); } catch (Exception ignored) {}
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+            try { out.close(); } catch (Exception ignored) {}
         }
     }
 
@@ -1905,8 +2677,9 @@ public class DownloadEngine {
     }
 
     private static long backoff(int attempt) {
-        long ms = 500L * (1L << Math.min(attempt, 4));
-        return Math.min(ms, 8000L);
+        // 断线后快速重试：首次 400ms，之后 800/1600/3200，封顶 3 秒，避免长时间 0 B/s 干等。
+        long ms = 400L * (1L << Math.min(attempt, 3));
+        return Math.min(ms, 3000L);
     }
 
     private static void sleepBackoff(int attempt) throws InterruptedException {

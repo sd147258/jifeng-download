@@ -13,7 +13,7 @@
         android:orientation="horizontal"
         android:gravity="center_vertical"
         android:paddingTop="16dp"
-        android:paddingBottom="10dp">
+        android:paddingBottom="12dp">
 
         <LinearLayout
             android:layout_width="0dp"
@@ -26,10 +26,11 @@
                 android:layout_height="wrap_content"
                 android:text="@string/app_name"
                 android:textColor="@color/text"
-                android:textSize="22sp"
+                android:textSize="24sp"
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/subtitle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
@@ -39,30 +40,110 @@
         </LinearLayout>
 
         <TextView
+            android:id="@+id/btnReport"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="6dp"
+            android:background="@drawable/bg_btn_mini"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingLeft="12dp"
+            android:paddingRight="12dp"
+            android:paddingTop="7dp"
+            android:paddingBottom="7dp"
+            android:text="@string/report"
+            android:textColor="@color/teal_light"
+            android:textSize="12sp" />
+
+        <TextView
             android:id="@+id/btnSettings"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:padding="8dp"
-            android:text="@string/settings"
-            android:textColor="@color/dim"
-            android:textSize="12sp"
+            android:background="@drawable/bg_btn_mini"
             android:clickable="true"
-            android:focusable="true" />
+            android:focusable="true"
+            android:paddingLeft="12dp"
+            android:paddingRight="12dp"
+            android:paddingTop="7dp"
+            android:paddingBottom="7dp"
+            android:text="@string/settings"
+            android:textColor="@color/text"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/cloudLink"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
+        android:background="@drawable/bg_panel"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingLeft="10dp"
+        android:paddingRight="10dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:layout_width="30dp"
+            android:layout_height="30dp"
+            android:background="@drawable/bg_btn_mini"
+            android:gravity="center"
+            android:text="云"
+            android:textColor="@color/teal_light"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="9dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/cloudLinkTitle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="云匣联动"
+                android:textColor="@color/text"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/cloudLinkSub"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:maxLines="1"
+                android:ellipsize="end"
+                android:text="检查中…"
+                android:textColor="@color/dim"
+                android:textSize="10sp" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/cloudLinkAction"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="打开 ›"
+            android:textColor="@color/teal_light"
+            android:textSize="11sp" />
     </LinearLayout>
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:gravity="center_vertical"
+        android:orientation="vertical"
         android:background="@drawable/bg_panel"
         android:padding="10dp">
 
         <EditText
             android:id="@+id/urlInput"
-            android:layout_width="0dp"
-            android:layout_height="44dp"
-            android:layout_weight="1"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
             android:background="@drawable/bg_input"
             android:hint="@string/hint_url"
             android:inputType="textUri"
@@ -75,117 +156,179 @@
             android:textColorHint="@color/dim2"
             android:textSize="13sp" />
 
-        <Button
-            android:id="@+id/btnDecode"
-            android:layout_width="wrap_content"
-            android:layout_height="44dp"
-            android:layout_marginStart="8dp"
-            android:background="@drawable/bg_btn_ghost"
-            android:minWidth="0dp"
-            android:minHeight="0dp"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
-            android:stateListAnimator="@null"
-            android:text="@string/decode"
-            android:textAllCaps="false"
-            android:textColor="@color/teal_light"
-            android:textSize="12sp" />
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="支持直链 / 磁力 / m3u8 / FTP · 网页嗅探可抓 JS 页面，一次可贴多条"
+            android:textColor="@color/dim2"
+            android:textSize="10sp" />
 
-        <Button
-            android:id="@+id/btnPaste"
-            android:layout_width="wrap_content"
-            android:layout_height="44dp"
-            android:layout_marginStart="8dp"
-            android:background="@drawable/bg_btn_ghost"
-            android:minWidth="0dp"
-            android:minHeight="0dp"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
-            android:stateListAnimator="@null"
-            android:text="@string/paste"
-            android:textAllCaps="false"
-            android:textColor="@color/text"
-            android:textSize="12sp" />
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:layout_marginTop="8dp"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:baselineAligned="false">
 
-        <Button
-            android:id="@+id/btnAdd"
-            android:layout_width="wrap_content"
-            android:layout_height="44dp"
-            android:layout_marginStart="8dp"
-            android:background="@drawable/bg_btn_primary"
-            android:minWidth="0dp"
-            android:minHeight="0dp"
-            android:paddingLeft="16dp"
-            android:paddingRight="16dp"
-            android:stateListAnimator="@null"
-            android:text="@string/download"
-            android:textAllCaps="false"
-            android:textColor="#ffffff"
-            android:textSize="13sp"
-            android:textStyle="bold" />
+            <TextView
+                android:id="@+id/btnGrabPage"
+                android:layout_width="0dp"
+                android:layout_weight="1"
+                android:layout_height="match_parent"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="start|center_vertical"
+                android:text="@string/grab_page"
+                android:textColor="@color/teal_light"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnDecode"
+                android:layout_width="wrap_content"
+                android:layout_height="38dp"
+                android:background="@drawable/bg_btn_ghost"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:stateListAnimator="@null"
+                android:text="@string/decode"
+                android:textAllCaps="false"
+                android:textColor="@color/teal_light"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnPaste"
+                android:layout_width="wrap_content"
+                android:layout_height="38dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_btn_ghost"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingLeft="10dp"
+                android:paddingRight="10dp"
+                android:stateListAnimator="@null"
+                android:text="@string/paste"
+                android:textAllCaps="false"
+                android:textColor="@color/text"
+                android:textSize="11sp" />
+
+            <Button
+                android:id="@+id/btnAdd"
+                android:layout_width="wrap_content"
+                android:layout_height="38dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_btn_primary"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingLeft="14dp"
+                android:paddingRight="14dp"
+                android:stateListAnimator="@null"
+                android:text="@string/download"
+                android:textAllCaps="false"
+                android:textColor="#ffffff"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
     </LinearLayout>
-
-    <TextView
-        android:id="@+id/btnGrabPage"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:clickable="true"
-        android:paddingLeft="12dp"
-        android:paddingRight="12dp"
-        android:paddingTop="8dp"
-        android:paddingBottom="2dp"
-        android:text="@string/grab_page"
-        android:textColor="@color/teal_light"
-        android:textSize="12sp" />
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:paddingTop="10dp">
+        android:baselineAligned="false"
+        android:background="@drawable/bg_card"
+        android:paddingLeft="14dp"
+        android:paddingRight="14dp"
+        android:paddingTop="9dp"
+        android:paddingBottom="9dp">
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="总速度"
+                android:textColor="@color/dim2"
+                android:textSize="9sp" />
+
+            <TextView
+                android:id="@+id/speed"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="1dp"
+                android:text="0 B/s"
+                android:textColor="@color/teal_light"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/queueInfo"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="end"
+            android:text="0 个任务 · 并发 2"
+            android:textColor="@color/dim"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="9dp"
+        android:orientation="horizontal"
+        android:background="@drawable/bg_tab_bar"
+        android:padding="4dp">
 
         <TextView
             android:id="@+id/tabActive"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:background="@drawable/bg_btn_mini"
+            android:layout_weight="1"
+            android:background="@drawable/bg_tab_selected"
             android:clickable="true"
             android:focusable="true"
-            android:paddingLeft="14dp"
-            android:paddingRight="14dp"
-            android:paddingTop="6dp"
-            android:paddingBottom="6dp"
+            android:gravity="center"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
             android:text="进行中 0"
-            android:textColor="@color/teal_light"
-            android:textSize="12sp" />
+            android:textColor="@color/text"
+            android:textSize="12sp"
+            android:textStyle="bold" />
 
         <TextView
             android:id="@+id/tabDone"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
+            android:layout_weight="1"
             android:clickable="true"
             android:focusable="true"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
-            android:paddingTop="6dp"
-            android:paddingBottom="6dp"
+            android:gravity="center"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
             android:text="已完成 0"
             android:textColor="@color/dim"
             android:textSize="12sp" />
 
         <TextView
             android:id="@+id/tabOther"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
+            android:layout_weight="1"
             android:clickable="true"
             android:focusable="true"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
-            android:paddingTop="6dp"
-            android:paddingBottom="6dp"
+            android:gravity="center"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
             android:text="失败 0"
             android:textColor="@color/dim"
             android:textSize="12sp" />
@@ -196,7 +339,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:minHeight="20dp"
-        android:paddingTop="6dp"
+        android:paddingTop="4dp"
         android:textColor="@color/teal_light"
         android:textSize="11sp" />
 
@@ -207,7 +350,7 @@
         android:orientation="horizontal"
         android:gravity="center_vertical"
         android:background="@drawable/bg_panel"
-        android:padding="10dp"
+        android:padding="8dp"
         android:visibility="gone">
 
         <TextView
@@ -216,63 +359,157 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:textColor="@color/text"
-            android:textSize="13sp"
+            android:textSize="12sp"
             android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btnSelectAll"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:paddingTop="5dp"
+            android:paddingBottom="5dp"
+            android:text="全选"
+            android:textColor="@color/teal_light"
+            android:textSize="11sp" />
+
+        <Button
+            android:id="@+id/btnBatchResume"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_btn_ghost"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:stateListAnimator="@null"
+            android:text="继续"
+            android:textAllCaps="false"
+            android:textColor="@color/teal_light"
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/btnBatchPause"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginStart="8dp"
+            android:layout_height="34dp"
+            android:layout_marginStart="6dp"
             android:background="@drawable/bg_btn_ghost"
             android:minWidth="0dp"
             android:minHeight="0dp"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
             android:stateListAnimator="@null"
             android:text="@string/batch_pause"
             android:textAllCaps="false"
             android:textColor="@color/amber"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/btnBatchDelete"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginStart="8dp"
+            android:layout_height="34dp"
+            android:layout_marginStart="6dp"
             android:background="@drawable/bg_btn_ghost"
             android:minWidth="0dp"
             android:minHeight="0dp"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
             android:stateListAnimator="@null"
             android:text="@string/batch_delete"
             android:textAllCaps="false"
             android:textColor="@color/red"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/btnExitSel"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
-            android:layout_marginStart="8dp"
+            android:layout_height="34dp"
+            android:layout_marginStart="4dp"
             android:background="@drawable/bg_btn_ghost"
             android:minWidth="0dp"
             android:minHeight="0dp"
-            android:paddingLeft="12dp"
-            android:paddingRight="12dp"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
             android:stateListAnimator="@null"
             android:text="@string/exit_sel"
             android:textAllCaps="false"
             android:textColor="@color/dim"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:baselineAligned="false">
+
+        <TextView
+            android:id="@+id/btnPauseAll"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_btn_mini"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp"
+            android:text="全部暂停"
+            android:textColor="@color/amber"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/btnMulti"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:padding="6dp"
+            android:text="多选"
+            android:textColor="@color/teal_light"
+            android:textSize="11sp" />
+
+        <TextView
+            android:id="@+id/btnSort"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:padding="6dp"
+            android:text="排序 · 最近"
+            android:textColor="@color/dim"
+            android:textSize="11sp" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <TextView
+            android:id="@+id/btnClearDone"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:clickable="true"
+            android:focusable="true"
+            android:padding="6dp"
+            android:text="清理已完成"
+            android:textColor="@color/dim2"
+            android:textSize="11sp" />
     </LinearLayout>
 
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:layout_marginTop="4dp">
+        android:layout_marginTop="2dp">
 
         <ListView
             android:id="@+id/list"
@@ -291,7 +528,11 @@
             android:layout_height="wrap_content"
             android:layout_gravity="center"
             android:gravity="center"
-            android:lineSpacingExtra="4dp"
+            android:lineSpacingExtra="5dp"
+            android:drawableTop="@drawable/ic_empty_download"
+            android:drawablePadding="14dp"
+            android:paddingLeft="24dp"
+            android:paddingRight="24dp"
             android:text="@string/empty"
             android:textColor="@color/dim2"
             android:textSize="13sp" />
@@ -305,12 +546,12 @@
         android:paddingBottom="10dp">
 
         <TextView
-            android:id="@+id/speed"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:textColor="@color/dim"
-            android:textSize="11sp" />
+            android:text="断点续传 · 网页嗅探 · 多协议"
+            android:textColor="@color/dim2"
+            android:textSize="10sp" />
 
         <TextView
             android:layout_width="wrap_content"

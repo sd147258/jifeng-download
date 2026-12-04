@@ -2,22 +2,29 @@ package com.jifeng.download;
 
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * m3u8 下载器（纯 Java，不依赖 android.*）：
  *  - 解析 master playlist，选 BANDWIDTH 最高的一路；
- *  - 分片 4 路并发，单片最多重试 5 次（403/404/410 不重试）；
+ *  - 分片 8 路并发，单片最多重试 6 次（403/404/410 不重试）；
+ *  - 已完成分片保留为 .part.segN，失败/重试只补缺失分片，不再清空全部进度；
  *  - fMP4（含 #EXT-X-MAP 或 .m4s/.mp4 分片）：init 分片 + 媒体分片直接拼接为 .mp4；
  *  - TS 分片：先拼接为 .ts，转封装 MP4 由 Android 侧 {@link AndroidM3u8Post} 完成。
  *
@@ -44,6 +51,12 @@ public class M3u8Downloader {
         String url;
         long start = -1;
         long end = -1;
+        /** AES-128 密钥地址；空表示该分片未加密。 */
+        String keyUri = "";
+        /** 播放列表显式 IV；null 表示按 media sequence 推导。 */
+        byte[] iv;
+        /** 该分片在媒体序列中的序号，用于推导默认 IV。 */
+        long sequence;
     }
 
     static class MediaPlaylist {
@@ -58,8 +71,12 @@ public class M3u8Downloader {
     private static final Pattern MAP_URI_RE = Pattern.compile("URI=\"([^\"]+)\"");
     private static final Pattern MAP_BR_RE = Pattern.compile("BYTERANGE=\"(\\d+)(?:@(\\d+))?\"");
     private static final Pattern SEG_BR_RE = Pattern.compile("^#EXT-X-BYTERANGE:(\\d+)(?:@(\\d+))?");
-    private static final int CONCURRENCY = 4;
-    private static final int MAX_RETRY = 5;
+    private static final Pattern KEY_URI_RE = Pattern.compile("URI=\"([^\"]*)\"");
+    private static final Pattern KEY_IV_RE = Pattern.compile("IV=(0x[0-9A-Fa-f]+)");
+    private static final Pattern KEY_METHOD_RE = Pattern.compile("METHOD=([A-Za-z0-9-]+)");
+    private static final Pattern MEDIA_SEQ_RE = Pattern.compile("^#EXT-X-MEDIA-SEQUENCE:(\\d+)");
+    private static final int CONCURRENCY = 8;
+    private static final int MAX_RETRY = 6;
 
     private final DownloadEngine.Fetcher fetcher;
     private final File dir;
@@ -90,15 +107,23 @@ public class M3u8Downloader {
 
             String ext = pl.fmp4 ? "mp4" : "ts";
             task.ext = ext;
-            String base = DownloadEngine.nameFromUrl(playlistUrl);
-            base = base.replaceAll("\\.m3u8$", "");
-            task.filename = DownloadEngine.freeName(dir, DownloadEngine.applyExt(DownloadEngine.safe(base), ext));
+            String base = task.title != null && task.title.length() > 0
+                    ? task.title : FileNameUtil.playlistName(playlistUrl);
+            String oldName = task.filename == null ? "" : task.filename;
+            String low = oldName.toLowerCase();
+            // 续传必须沿用上次落盘的文件名，否则分片临时件会换一套名字，等于从头下载。
+            // 新任务若带网页原标题，第一次就按标题命名；旧任务仍沿用原来的 URL 名。
+            if (low.length() == 0 || low.endsWith(".m3u8") || !low.endsWith("." + ext)) {
+                task.filename = DownloadEngine.freeName(dir,
+                        FileNameUtil.withExt(DownloadEngine.safe(base), ext, true));
+            }
 
             File out = task.file();
             List<File> parts = new ArrayList<>();
             long total = 0;
+            Map<String, byte[]> keyCache = Collections.synchronizedMap(new HashMap<String, byte[]>());
 
-            // init 分片（fMP4）
+            // init 分片（fMP4）：已完成就复用，不再重复请求。
             File initPart = null;
             if (pl.initMapUrl != null) {
                 initPart = partFile(out, "init");
@@ -110,44 +135,68 @@ public class M3u8Downloader {
                 total += initPart.length();
             }
 
-            // 分片并发下载
-            AtomicLong doneBytes = new AtomicLong(total);
+            // 先盘点本地已完成分片，只把缺失的分片交给线程池。
             List<File> segParts = Collections.synchronizedList(new ArrayList<File>());
-            List<String> failures = Collections.synchronizedList(new ArrayList<String>());
-            ExecutorService pool = Executors.newFixedThreadPool(CONCURRENCY);
-            CountDownLatch latch = new CountDownLatch(pl.segments.size());
-
-            for (int k = 0; k < pl.segments.size(); k++) {
-                final Seg seg = pl.segments.get(k);
-                final int i = k;
-                pool.submit(new Runnable() {
-                    public void run() {
-                        try {
-                            File part = partFile(out, "seg" + i);
-                            if (!part.exists() || part.length() == 0) {
-                                byte[] bytes = fetchWithRetry(seg.url, seg.start, seg.end);
-                                writeBytes(part, bytes);
-                            }
-                            segParts.add(part);
-                            doneBytes.addAndGet(part.length());
-                            task.downloaded = doneBytes.get();
-                            synchronized (task.lock) {
-                                task.segments.add(new DownloadEngine.Segment(i, i, part.length()));
-                            }
-                            listener.onProgress(task);
-                        } catch (Exception e) {
-                            failures.add("分片 " + i + "：" + DownloadEngine.friendly(e));
-                        } finally {
-                            latch.countDown();
-                        }
-                    }
-                });
+            List<Integer> missing = new ArrayList<>();
+            long haveBytes = total;
+            synchronized (task.lock) {
+                task.segments.clear();
             }
-            latch.await();
-            pool.shutdown();
+            for (int k = 0; k < pl.segments.size(); k++) {
+                File part = partFile(out, "seg" + k);
+                long len = part.exists() ? part.length() : 0;
+                if (len > 0) {
+                    segParts.add(part);
+                    haveBytes += len;
+                    synchronized (task.lock) {
+                        task.segments.add(new DownloadEngine.Segment(k, k, len));
+                    }
+                } else {
+                    missing.add(k);
+                }
+            }
+            task.downloaded = haveBytes;
+            listener.onProgress(task);
+
+            AtomicLong doneBytes = new AtomicLong(haveBytes);
+            List<String> failures = Collections.synchronizedList(new ArrayList<String>());
+            CountDownLatch latch = new CountDownLatch(missing.size());
+            if (!missing.isEmpty()) {
+                ExecutorService pool = Executors.newFixedThreadPool(CONCURRENCY);
+                for (final int i : missing) {
+                    final Seg seg = pl.segments.get(i);
+                    pool.submit(new Runnable() {
+                        public void run() {
+                            try {
+                                File part = partFile(out, "seg" + i);
+                                if (!part.exists() || part.length() == 0) {
+                                    byte[] bytes = fetchWithRetry(seg.url, seg.start, seg.end);
+                                    bytes = decrypt(bytes, seg, keyCache);
+                                    writeBytes(part, bytes);
+                                }
+                                long len = part.length();
+                                segParts.add(part);
+                                doneBytes.addAndGet(len);
+                                task.downloaded = doneBytes.get();
+                                synchronized (task.lock) {
+                                    task.segments.add(new DownloadEngine.Segment(i, i, len));
+                                }
+                                listener.onProgress(task);
+                            } catch (Exception e) {
+                                failures.add("分片 " + i + "：" + DownloadEngine.friendly(e));
+                            } finally {
+                                latch.countDown();
+                            }
+                        }
+                    });
+                }
+                latch.await();
+                pool.shutdown();
+            }
 
             if (!failures.isEmpty()) {
-                cleanupParts(out, initPart, segParts);
+                // 关键修复：失败时保留所有已完成分片，点「重试」只补缺，不再从头下。
+                task.downloaded = doneBytes.get();
                 throw new IllegalStateException(failures.get(0));
             }
 
@@ -214,9 +263,40 @@ public class M3u8Downloader {
         long cursor = 0;
         long pendingLen = -1;
         long pendingStart = -1;
+        long mediaSeq = 0;
+        String currentKey = "";
+        byte[] currentIv = null;
         for (String raw : lines) {
             String line = raw.trim();
             if (line.length() == 0) continue;
+            if (line.startsWith("#EXT-X-MEDIA-SEQUENCE")) {
+                Matcher ms = MEDIA_SEQ_RE.matcher(line);
+                if (ms.find()) {
+                    try { mediaSeq = Long.parseLong(ms.group(1)); } catch (Exception ignored) {}
+                }
+                continue;
+            }
+            if (line.startsWith("#EXT-X-KEY")) {
+                Matcher mm = KEY_METHOD_RE.matcher(line);
+                String method = mm.find() ? mm.group(1).toUpperCase(java.util.Locale.US) : "";
+                if ("NONE".equals(method)) {
+                    currentKey = "";
+                    currentIv = null;
+                } else if ("AES-128".equals(method)) {
+                    Matcher mu = KEY_URI_RE.matcher(line);
+                    if (!mu.find() || mu.group(1).trim().length() == 0) {
+                        throw new IllegalArgumentException("HLS AES-128 密钥缺少 URI");
+                    }
+                    currentKey = resolve(baseUrl, mu.group(1).trim());
+                    Matcher mi = KEY_IV_RE.matcher(line);
+                    currentIv = mi.find() ? parseIv(mi.group(1)) : null;
+                } else {
+                    // SAMPLE-AES 等需要按样本解密，当前纯 Java 播放链路不支持；
+                    // 明确报错比把加密字节当 TS 拼出一个坏文件更安全。
+                    throw new IllegalArgumentException("不支持的 HLS 加密方式：" + method);
+                }
+                continue;
+            }
             if (line.startsWith("#EXT-X-MAP")) {
                 Matcher mu = MAP_URI_RE.matcher(line);
                 if (mu.find()) pl.initMapUrl = resolve(baseUrl, mu.group(1));
@@ -240,6 +320,9 @@ public class M3u8Downloader {
             if (line.startsWith("#")) continue;
             Seg seg = new Seg();
             seg.url = resolve(baseUrl, line);
+            seg.keyUri = currentKey;
+            seg.iv = currentIv;
+            seg.sequence = mediaSeq + pl.segments.size();
             if (pendingLen >= 0) {
                 seg.start = pendingStart;
                 seg.end = pendingStart + pendingLen - 1;
@@ -263,9 +346,54 @@ public class M3u8Downloader {
         }
     }
 
+    /** #EXT-X-KEY 的 IV=0x... 固定为 16 字节。 */
+    static byte[] parseIv(String text) {
+        String hex = text == null ? "" : text.trim();
+        if (hex.startsWith("0x") || hex.startsWith("0X")) hex = hex.substring(2);
+        if (hex.length() != 32) throw new IllegalArgumentException("HLS IV 不是 16 字节");
+        byte[] iv = new byte[16];
+        for (int i = 0; i < 16; i++) {
+            iv[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return iv;
+    }
+
+    /** 未显式给 IV 时，HLS 用媒体序列号作为 128-bit IV（高 8 字节 0）。 */
+    static byte[] sequenceIv(long sequence) {
+        byte[] iv = new byte[16];
+        long v = sequence;
+        for (int i = 15; i >= 8; i--) {
+            iv[i] = (byte) (v & 0xff);
+            v >>>= 8;
+        }
+        return iv;
+    }
+
     // ---------------------------------------------------------------- 下载 / 拼接
-    private byte[] fetchWithRetry(String url, long start, long end) throws Exception {
-        int attempts = 0;
+    /** AES-128 分片解密；未加密分片原样返回。 */
+    private byte[] decrypt(byte[] data, Seg seg, Map<String, byte[]> keyCache) throws Exception {
+        if (seg.keyUri == null || seg.keyUri.length() == 0) return data;
+        if (data == null || data.length == 0) throw new IOException("HLS 加密分片为空");
+        if (data.length % 16 != 0) throw new IOException("HLS 加密分片长度不是 16 的倍数");
+        byte[] key = keyCache.get(seg.keyUri);
+        if (key == null) {
+            key = fetchWithRetry(seg.keyUri, -1, -1);
+            if (key == null || key.length != 16) {
+                throw new IOException("HLS AES-128 密钥长度不是 16 字节");
+            }
+            keyCache.put(seg.keyUri, key);
+        }
+        byte[] iv = seg.iv != null ? seg.iv : sequenceIv(seg.sequence);
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(iv));
+        try {
+            return cipher.doFinal(data);
+        } catch (Exception e) {
+            throw new IOException("HLS 分片解密失败：" + e.getMessage());
+        }
+    }
+
+    private byte[] fetchWithRetry(String url, long start, long end) throws Exception {        int attempts = 0;
         while (true) {
             try {
                 return fetcher.getBytes(url, task.referer, task.cookie, task.ua, start, end);
@@ -273,11 +401,11 @@ public class M3u8Downloader {
                 if (!e.retryable) throw e;
                 attempts++;
                 if (attempts > MAX_RETRY) throw e;
-                Thread.sleep(500L * (1L << Math.min(attempts, 4)));
+                Thread.sleep(Math.min(2500L, 400L * (1L << Math.min(attempts, 3))));
             } catch (Exception e) {
                 attempts++;
                 if (attempts > MAX_RETRY) throw e;
-                Thread.sleep(500L * (1L << Math.min(attempts, 4)));
+                Thread.sleep(Math.min(2500L, 400L * (1L << Math.min(attempts, 3))));
             }
         }
     }
@@ -287,12 +415,19 @@ public class M3u8Downloader {
     }
 
     private static void writeBytes(File part, byte[] bytes) throws Exception {
-        FileOutputStream o = new FileOutputStream(part);
+        // 先写 .tmp，完整落盘后再改名；断线/被杀不会留下被当作“已完成”的半截分片。
+        File tmp = new File(part.getParentFile(), part.getName() + ".tmp");
+        FileOutputStream o = new FileOutputStream(tmp);
         try {
             o.write(bytes);
             o.flush();
         } finally {
             o.close();
+        }
+        if (part.exists()) part.delete();
+        if (!tmp.renameTo(part)) {
+            if (part.exists()) part.delete();
+            throw new IOException("分片落盘失败：" + part.getName());
         }
     }
 

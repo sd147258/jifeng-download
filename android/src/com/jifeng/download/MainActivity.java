@@ -8,22 +8,29 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.text.InputType;
+import android.view.MenuItem;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.PopupMenu;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -37,6 +44,7 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
     private EditText input;
     private TextView tip;
     private TextView speed;
+    private TextView queueInfo;
     private TextView empty;
     private ListView list;
     private TaskAdapter adapter;
@@ -45,16 +53,38 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
     private TextView tabActive;
     private TextView tabDone;
     private TextView tabOther;
+    private TextView btnPauseAll;
+    private TextView btnSort;
+    private TextView btnClearDone;
+    private TextView btnSelectAll;
+    private TextView btnBatchResume;
+    private View cloudLink;
+    private TextView cloudLinkTitle;
+    private TextView cloudLinkSub;
+    private TextView cloudLinkAction;
     /** 0=进行中，1=已完成，2=失败/取消。 */
     private int group;
+    /** 首次进入且“进行中”为空时，自动跳到有任务的分组；用户手动切过页签后不再抢焦点。 */
+    private boolean autoGroup = true;
+    private int errorCount;
+    private int pauseableCount;
+    /** 0=最近添加，1=文件名，2=文件大小，3=状态。 */
+    private int sortMode;
+    private int activeCount;
+    private int resumableCount;
+    private int doneCount;
     private Handler handler;
     private boolean clipChecked;
     private boolean askedOnce;
+    /** 网页嗅探 Activity 返回码。 */
+    private static final int REQ_WEB_SNIFF = 1201;
+    /** 服务被系统回收后，列表会短暂为空；限频重新拉起一次，避免任务“消失”。 */
+    private long lastServiceKick;
 
     private final Runnable tick = new Runnable() {
         public void run() {
             refresh();
-            handler.postDelayed(this, 600);
+            handler.postDelayed(this, 700);
         }
     };
 
@@ -64,12 +94,39 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         input = (EditText) findViewById(R.id.urlInput);
         tip = (TextView) findViewById(R.id.tip);
         speed = (TextView) findViewById(R.id.speed);
+        queueInfo = (TextView) findViewById(R.id.queueInfo);
         empty = (TextView) findViewById(R.id.empty);
         list = (ListView) findViewById(R.id.list);
         Button btnAdd = (Button) findViewById(R.id.btnAdd);
         Button btnPaste = (Button) findViewById(R.id.btnPaste);
         TextView btnGrab = (TextView) findViewById(R.id.btnGrabPage);
         TextView btnSettings = (TextView) findViewById(R.id.btnSettings);
+        TextView btnReport = (TextView) findViewById(R.id.btnReport);
+        TextView subtitle = (TextView) findViewById(R.id.subtitle);
+        cloudLink = findViewById(R.id.cloudLink);
+        cloudLinkTitle = (TextView) findViewById(R.id.cloudLinkTitle);
+        cloudLinkSub = (TextView) findViewById(R.id.cloudLinkSub);
+        cloudLinkAction = (TextView) findViewById(R.id.cloudLinkAction);
+        View.OnClickListener cloudClick = new View.OnClickListener() {
+            public void onClick(View v) {
+                onCloudLink();
+            }
+        };
+        cloudLink.setOnClickListener(cloudClick);
+        cloudLinkAction.setOnClickListener(cloudClick);
+        btnPauseAll = (TextView) findViewById(R.id.btnPauseAll);
+        btnSort = (TextView) findViewById(R.id.btnSort);
+        btnClearDone = (TextView) findViewById(R.id.btnClearDone);
+        btnSelectAll = (TextView) findViewById(R.id.btnSelectAll);
+        TextView btnMulti = (TextView) findViewById(R.id.btnMulti);
+        sortMode = getSharedPreferences("cfg", MODE_PRIVATE).getInt("sortMode", 0);
+        updateSortLabel();
+        try {
+            PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            subtitle.setText("v" + pi.versionName + " · 原名下载 · 云匣容错 · 分析报告");
+        } catch (Exception ignored) {
+        }
+        refreshCloudLink();
 
         adapter = new TaskAdapter(this, this);
         list.setAdapter(adapter);
@@ -96,8 +153,15 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
             }
         });
         Button btnBatchPause = (Button) findViewById(R.id.btnBatchPause);
+        Button btnBatchResume = (Button) findViewById(R.id.btnBatchResume);
         Button btnBatchDelete = (Button) findViewById(R.id.btnBatchDelete);
         Button btnExitSel = (Button) findViewById(R.id.btnExitSel);
+        this.btnBatchResume = btnBatchResume;
+        btnBatchResume.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                onBatchResume(adapter.selectedIds());
+            }
+        });
         btnBatchPause.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 onBatchPause(adapter.selectedIds());
@@ -114,6 +178,84 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                 selBar.setVisibility(View.GONE);
             }
         });
+        btnSelectAll.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (adapter.isAllSelected()) adapter.clearSelection();
+                else adapter.selectAll();
+                if (adapter.selectedIds().isEmpty()) selBar.setVisibility(View.GONE);
+            }
+        });
+        btnPauseAll.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (pauseableCount > 0) {
+                    startService(new Intent(MainActivity.this, DownloadService.class)
+                            .setAction(DownloadService.ACTION_PAUSE_ALL));
+                    setTip("已暂停全部任务");
+                } else if (resumableCount > 0) {
+                    startService(new Intent(MainActivity.this, DownloadService.class)
+                            .setAction(DownloadService.ACTION_RESUME_ALL));
+                    setTip("已继续全部任务");
+                } else {
+                    toast("当前没有可暂停或继续的任务");
+                }
+                refresh();
+            }
+        });
+        btnMulti.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (adapter.getCount() == 0) {
+                    toast("当前列表没有任务");
+                    return;
+                }
+                adapter.selectAll();
+                setTip("已进入多选，点任务卡可取消选中");
+            }
+        });
+        btnSort.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                PopupMenu pm = new PopupMenu(MainActivity.this, btnSort);
+                pm.getMenu().add(0, 0, 0, "智能排序（进行中、队列优先）");
+                pm.getMenu().add(0, 1, 1, "文件名");
+                pm.getMenu().add(0, 2, 2, "文件大小");
+                pm.getMenu().add(0, 3, 3, "任务状态");
+                pm.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
+                    public boolean onMenuItemClick(MenuItem item) {
+                        sortMode = item.getItemId();
+                        getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                                .putInt("sortMode", sortMode).apply();
+                        updateSortLabel();
+                        refresh();
+                        return true;
+                    }
+                });
+                pm.show();
+            }
+        });
+        btnClearDone.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (group == 2) {
+                    retryAllFailed();
+                    return;
+                }
+                if (doneCount <= 0) {
+                    toast("还没有已完成的任务");
+                    return;
+                }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("清理已完成")
+                        .setMessage("将移除 " + doneCount + " 条已完成记录；已下载的文件会保留。")
+                        .setPositiveButton("清理记录", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) {
+                                startService(new Intent(MainActivity.this, DownloadService.class)
+                                        .setAction(DownloadService.ACTION_CLEAR_DONE));
+                                setTip("正在清理已完成记录…");
+                                refresh();
+                            }
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+            }
+        });
 
         btnAdd.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
@@ -128,7 +270,14 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         });
         btnGrab.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
+                openWebSniff();
+            }
+        });
+        btnGrab.setOnLongClickListener(new View.OnLongClickListener() {
+            public boolean onLongClick(View v) {
                 grabPageFlow(false);
+                toast("快速抓页：只读静态 HTML，不执行网页 JS");
+                return true;
             }
         });
         btnPaste.setOnClickListener(new View.OnClickListener() {
@@ -139,6 +288,11 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         btnSettings.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 showSettings();
+            }
+        });
+        btnReport.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                startActivity(new android.content.Intent(MainActivity.this, ReportActivity.class));
             }
         });
         input.setOnEditorActionListener(new TextView.OnEditorActionListener() {
@@ -243,6 +397,10 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         String noDht = intent.getStringExtra("no_dht");
         if (noDht != null) BtDownloader.dhtEnabled = !"1".equals(noDht) && !"true".equals(noDht);
         if (intent.getBooleanExtra("force_dht", false)) BtDownloader.forceDht = true;
+        if (intent.hasExtra("cloud_box")) {
+            getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                    .putBoolean("cloudBoxOn", intent.getBooleanExtra("cloud_box", true)).apply();
+        }
         if (intent.getBooleanExtra("auto_open", false)) {
             autoOpen = true;
             autoOpenArmed = true;
@@ -269,6 +427,11 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         if (start != null && start.length() > 0) {
             addToQueue(start, "", "");
             input.setText(start);
+            return;
+        }
+        if (intent.getBooleanExtra("pause_all", false)) {
+            DownloadService.debugPauseAll();
+            toast("已暂停全部任务（自检）");
             return;
         }
         if (intent.getBooleanExtra("stream_first", false)) {
@@ -305,6 +468,7 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
 
     protected void onResume() {
         super.onResume();
+        refreshCloudLink();
         handler.removeCallbacks(tick);
         handler.post(tick);
         if (!clipChecked) {
@@ -358,7 +522,7 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                         } else {
                             setTip("解码成功，开始下载");
                         }
-                        addToQueue(best.url, best.referer, best.cookie);
+                        addToQueue(best.url, best.referer, best.cookie, "", r.pageTitle);
                         input.setText("");
                         toast("M3U8".equals(best.kind)
                                 ? "m3u8 已解析，开始下载"
@@ -411,6 +575,54 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
     /** 入队：前台服务被系统拒绝启动时做一次降级重试，并给出明确提示。 */
     // ---------------------------------------------------------------- 整页抓取
     /** 抓当前输入框里那一页的所有可下载文件；autoAll=true 时直接全部入队（自检/无触摸环境用）。 */
+    /**
+     * 打开内置网页嗅探器。它和“抓本页链接”的区别是真正执行页面 JS：
+     * 抖音/B站这类静态 HTML 不给直链的页面，靠 WebView 的网络请求和 DOM 扫描来捕获。
+     */
+    private void openWebSniff() {
+        String raw = input.getText().toString().trim();
+        if (raw.length() == 0) raw = clipText();
+        String url = Sniffer.extractUrl(raw);
+        if (url.length() == 0) {
+            toast("先输入网页地址，或从浏览器分享一个网页链接");
+            return;
+        }
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+            toast("网页嗅探只支持 http/https 网页；磁力/FTP 请直接下载");
+            return;
+        }
+        Intent i = new Intent(this, WebSniffActivity.class);
+        i.putExtra(WebSniffActivity.EXTRA_START_URL, url);
+        startActivityForResult(i, REQ_WEB_SNIFF);
+    }
+
+    /** 网页嗅探返回多个地址：逐个带各自的 Referer/Cookie/UA 入队。 */
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_WEB_SNIFF || resultCode != RESULT_OK || data == null) return;
+        ArrayList<String> urls = data.getStringArrayListExtra(WebSniffActivity.EXTRA_URLS);
+        ArrayList<String> refs = data.getStringArrayListExtra(WebSniffActivity.EXTRA_REFERERS);
+        ArrayList<String> cookies = data.getStringArrayListExtra(WebSniffActivity.EXTRA_COOKIES);
+        ArrayList<String> uas = data.getStringArrayListExtra(WebSniffActivity.EXTRA_UAS);
+        ArrayList<String> names = data.getStringArrayListExtra(WebSniffActivity.EXTRA_NAMES);
+        if (urls == null || urls.isEmpty()) return;
+        int added = 0;
+        for (int i = 0; i < urls.size(); i++) {
+            String ref = refs != null && i < refs.size() ? refs.get(i) : "";
+            String ck = cookies != null && i < cookies.size() ? cookies.get(i) : "";
+            String ua = uas != null && i < uas.size() ? uas.get(i) : "";
+            String nm = names != null && i < names.size() ? names.get(i) : "";
+            if (addToQueue(urls.get(i), ref, ck, ua, nm)) added++;
+        }
+        if (added > 0) {
+            input.setText("");
+            setTip("已从网页嗅探加入 " + added + " 个任务");
+            toast("已加入 " + added + " 个下载任务");
+        } else {
+            setTip("没有新增任务（可能都已在队列中）");
+        }
+    }
+
     private void grabPageFlow(final boolean autoAll) {
         final String text = input.getText().toString().trim();
         if (text.length() == 0) {
@@ -480,8 +692,7 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         int added = 0;
         for (int i = 0; i < pr.links.size(); i++) {
             if (checked != null && !checked[i]) continue;
-            addToQueue(pr.links.get(i), pr.pageUrl, pr.cookie);
-            added++;
+            if (addToQueue(pr.links.get(i), pr.pageUrl, pr.cookie, "", pr.pageTitle)) added++;
         }
         if (added == 0) {
             toast("一个都没勾");
@@ -504,30 +715,60 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         }
     }
 
-    private void addToQueue(String url, String referer, String cookie) {
-        // 新任务入队后自动切到「进行中」，否则停在「已完成」页签会以为没加进去
-        group = 0;
-        adapter.clearSelection();
-        selBar.setVisibility(View.GONE);
+    private boolean addToQueue(String url, String referer, String cookie) {
+        return addToQueue(url, referer, cookie, "");
+    }
+
+    private boolean addToQueue(String url, String referer, String cookie, String ua) {
+        return addToQueue(url, referer, cookie, ua, "");
+    }
+
+    private boolean addToQueue(String url, String referer, String cookie, String ua, String title) {
         if (url != null && url.startsWith("thunder://")) {
             String real = Thunder.decode(url);
             if (real != null && real.length() > 0) url = real;
         }
+        if (isAlreadyQueued(url)) {
+            setTip("这个链接已经在队列中，没有重复添加");
+            toast("已在队列中");
+            return false;
+        }
+        // 新任务入队后自动切到「进行中」，否则停在「已完成」页签会以为没加进去
+        group = 0;
+        autoGroup = false;
+        adapter.clearSelection();
+        selBar.setVisibility(View.GONE);
         Intent i = new Intent(this, DownloadService.class)
                 .setAction(DownloadService.ACTION_ADD)
                 .putExtra(DownloadService.EXTRA_URL, url);
-        if (referer != null && referer.length() > 0) i.putExtra(DownloadService.EXTRA_REFERER, referer);
+        if (title != null && title.length() > 0) i.putExtra(DownloadService.EXTRA_NAME, title);        if (referer != null && referer.length() > 0) i.putExtra(DownloadService.EXTRA_REFERER, referer);
         if (cookie != null && cookie.length() > 0) i.putExtra(DownloadService.EXTRA_COOKIE, cookie);
+        if (ua != null && ua.length() > 0) i.putExtra(DownloadService.EXTRA_UA, ua);
         try {
             startService(i);
+            return true;
         } catch (Exception e) {
             try {
                 if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
                 else throw e;
+                return true;
             } catch (Exception e2) {
                 toast("系统拦住了后台启动下载，请回到 App 界面再点一次");
+                return false;
             }
         }
+    }
+
+    private boolean isAlreadyQueued(String url) {
+        if (url == null || url.length() == 0) return false;
+        for (DownloadEngine.Task t : DownloadService.snapshot()) {
+            if (url.equals(t.url)
+                    && ("pending".equals(t.status) || "preparing".equals(t.status)
+                    || "running".equals(t.status) || "paused".equals(t.status))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void openInBrowser(String url) {
@@ -561,7 +802,7 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                 toast(m == null ? "磁力链格式不对：应以 magnet:? 开头" : m.errorHint());
                 return;
             }
-            addToQueue(raw, "", "");
+            if (!addToQueue(raw, "", "")) return;
             input.setText("");
             setTip(m.trackers.isEmpty()
                     ? "已加入队列，但这条磁力链没有 tracker，可能找不到下载源"
@@ -574,7 +815,7 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
             return;
         }
         if (raw.toLowerCase().startsWith("ftp://")) {
-            addToQueue(raw, "", "");
+            if (!addToQueue(raw, "", "")) return;
             input.setText("");
             setTip("已加入队列：FTP 下载（单连接，支持断点续传）");
             askNotification();
@@ -595,9 +836,9 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
             decode();
             return;
         }
-        addToQueue(url, "", "");
+        boolean ok = addToQueue(url, "", "");
         input.setText("");
-        setTip("已加入队列，正在解析链接…");
+        if (ok) setTip("已加入队列，正在解析链接…");
         askNotification();
     }
 
@@ -624,7 +865,7 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                         if (m == null || !m.valid()) {
                             fails.add(m != null && m.v2Only() ? "v2(btmh) 磁力暂不支持" : "磁力链缺 btih");
                         } else {
-                            jobs.add(new String[]{link, "", ""});
+                            jobs.add(new String[]{link, "", "", ""});
                         }
                         continue;
                     }
@@ -635,7 +876,8 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                     if (best != null && best.url.length() > 0) {
                         jobs.add(new String[]{best.url,
                                 best.referer == null ? "" : best.referer,
-                                best.cookie == null ? "" : best.cookie});
+                                best.cookie == null ? "" : best.cookie,
+                                r.pageTitle == null ? "" : r.pageTitle});
                         continue;
                     }
                     fails.add(r.failReason == null || r.failReason.length() == 0
@@ -643,9 +885,14 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                 }
                 handler.post(new Runnable() {
                     public void run() {
-                        for (String[] j : jobs) addToQueue(j[0], j[1], j[2]);
+                        java.util.HashSet<String> seen = new java.util.HashSet<String>();
+                        int added = 0;
+                        for (String[] j : jobs) {
+                            if (j[0] == null || !seen.add(j[0])) continue;
+                            if (addToQueue(j[0], j[1], j[2], "", j.length > 3 ? j[3] : "")) added++;
+                        }
                         input.setText(tail.toString());
-                        setTip("批量加入 " + jobs.size() + " 个任务"
+                        setTip("批量加入 " + added + " 个任务"
                                 + (fails.isEmpty() ? "" : ("，" + fails.size() + " 条没解析成功")));
                         if (!fails.isEmpty()) toast("没解析成功：" + fails.get(0));
                         askNotification();
@@ -688,26 +935,60 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         setTip("已接收分享链接");
     }
 
+    /** HH:mm 校验；定时设置只接受 00:00–23:59。 */
+    private boolean validClock(String s) {
+        if (s == null || !s.matches("[0-2][0-9]:[0-5][0-9]")) return false;
+        int h = Integer.parseInt(s.substring(0, 2));
+        return h <= 23;
+    }
+
     private void showSettings() {
         int dp = (int) (getResources().getDisplayMetrics().density * 20);
+        ScrollView scroll = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp, dp / 2, dp, 0);
+        box.setPadding(dp, dp / 3, dp, dp / 2);
 
-        TextView label = new TextView(this);
-        label.setText("分段并发上限（默认 8，引擎封顶 8）");
-        label.setTextSize(13);
-        box.addView(label);
+        TextView perf = new TextView(this);
+        perf.setText("下载性能");
+        perf.setTextSize(12);
+        perf.setTextColor(getColor(R.color.teal_light));
+        perf.setTypeface(null, Typeface.BOLD);
+        box.addView(perf);
+
+        TextView segLabel = new TextView(this);
+        segLabel.setText("分段并发（1–16；极速模式默认 16 段，服务器支持 Range 才会拆分）");
+        segLabel.setTextSize(13);
+        segLabel.setPadding(0, dp / 3, 0, 0);
+        box.addView(segLabel);
 
         final EditText num = new EditText(this);
         num.setInputType(InputType.TYPE_CLASS_NUMBER);
         num.setText(String.valueOf(getSharedPreferences("cfg", MODE_PRIVATE).getInt("segments", 8)));
         box.addView(num);
 
+        final android.widget.CheckBox fastMode = new android.widget.CheckBox(this);
+        fastMode.setText("极速模式：固定 16 段并发，优先跑满带宽");
+        fastMode.setTextSize(13);
+        fastMode.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("fastMode", true));
+        box.addView(fastMode);
+
+        TextView parallelLabel = new TextView(this);
+        parallelLabel.setText("同时下载任务（1–4，默认 2；多出的任务自动排队）");
+        parallelLabel.setTextSize(13);
+        parallelLabel.setPadding(0, dp / 3, 0, 0);
+        box.addView(parallelLabel);
+
+        final EditText parallelInput = new EditText(this);
+        parallelInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        parallelInput.setText(String.valueOf(getSharedPreferences("cfg", MODE_PRIVATE).getInt("parallel", 2)));
+        box.addView(parallelInput);
+
         TextView speedLabel = new TextView(this);
         speedLabel.setText("全局限速（KB/s，0 = 不限）");
         speedLabel.setTextSize(13);
-        speedLabel.setPadding(0, dp / 2, 0, 0);
+        speedLabel.setPadding(0, dp / 3, 0, 0);
         box.addView(speedLabel);
 
         final EditText speedInput = new EditText(this);
@@ -716,23 +997,118 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                 .getLong("speedKb", 0)));
         box.addView(speedInput);
 
+        TextView retryLabel = new TextView(this);
+        retryLabel.setText("失败自动重试（0–3 次；只重试网络类错误，403/404 不重试）");
+        retryLabel.setTextSize(13);
+        retryLabel.setPadding(0, dp / 3, 0, 0);
+        box.addView(retryLabel);
+
+        final EditText retryInput = new EditText(this);
+        retryInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        retryInput.setText(String.valueOf(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getInt("autoRetry", 1)));
+        box.addView(retryInput);
+
+        final android.widget.CheckBox wifiOnly = new android.widget.CheckBox(this);
+        wifiOnly.setText("仅 Wi-Fi / 以太网下载（移动流量下自动暂停，回到 Wi-Fi 自动续传）");
+        wifiOnly.setTextSize(13);
+        wifiOnly.setPadding(0, dp / 4, 0, 0);
+        wifiOnly.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("wifiOnly", false));
+        box.addView(wifiOnly);
+
+        TextView scheduleLabel = new TextView(this);
+        scheduleLabel.setText("定时下载 / 闲时计划");
+        scheduleLabel.setTextSize(12);
+        scheduleLabel.setTextColor(getColor(R.color.teal_light));
+        scheduleLabel.setTypeface(null, Typeface.BOLD);
+        scheduleLabel.setPadding(0, dp / 2, 0, 0);
+        box.addView(scheduleLabel);
+
+        final android.widget.CheckBox scheduleOn = new android.widget.CheckBox(this);
+        scheduleOn.setText("只在设定时间段内下载（窗口外自动暂停，到点自动续传）");
+        scheduleOn.setTextSize(13);
+        scheduleOn.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("scheduleOn", false));
+        box.addView(scheduleOn);
+
+        final EditText scheduleStart = new EditText(this);
+        scheduleStart.setSingleLine(true);
+        scheduleStart.setHint("开始时间 HH:mm，例如 00:00");
+        scheduleStart.setText(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getString("scheduleStart", "00:00"));
+        box.addView(scheduleStart);
+
+        final EditText scheduleEnd = new EditText(this);
+        scheduleEnd.setSingleLine(true);
+        scheduleEnd.setHint("结束时间 HH:mm，例如 07:00");
+        scheduleEnd.setText(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getString("scheduleEnd", "07:00"));
+        box.addView(scheduleEnd);
+
+        TextView scheduleHint = new TextView(this);
+        scheduleHint.setText("支持跨午夜：例如 23:00–07:00。开始和结束相同表示全天放行；窗口外点「继续」只会排队，不会偷跑流量。");
+        scheduleHint.setTextSize(12);
+        scheduleHint.setTextColor(getColor(R.color.dim));
+        scheduleHint.setPadding(0, dp / 6, 0, 0);
+        box.addView(scheduleHint);
+
+        TextView naming = new TextView(this);
+        naming.setText("文件命名");
+        naming.setTextSize(12);
+        naming.setTextColor(getColor(R.color.teal_light));
+        naming.setTypeface(null, Typeface.BOLD);
+        naming.setPadding(0, dp / 2, 0, 0);
+        box.addView(naming);
+
+        TextView namingHint = new TextView(this);
+        namingHint.setText("优先采用服务器建议的文件名；从链接取名字时去掉参数，补全真实扩展名，清理 : * ? 等非法字符；重名自动编号为「文件名 (1).扩展名」。");
+        namingHint.setTextSize(12);
+        namingHint.setTextColor(getColor(R.color.dim));
+        namingHint.setPadding(0, dp / 5, 0, 0);
+        box.addView(namingHint);
+
+        TextView done = new TextView(this);
+        done.setText("完成与保存");
+        done.setTextSize(12);
+        done.setTextColor(getColor(R.color.teal_light));
+        done.setTypeface(null, Typeface.BOLD);
+        done.setPadding(0, dp / 2, 0, 0);
+        box.addView(done);
+
         final android.widget.CheckBox sound = new android.widget.CheckBox(this);
         sound.setText("下载完成时响铃 + 震动提醒");
         sound.setTextSize(13);
-        sound.setPadding(0, dp / 2, 0, 0);
+        sound.setPadding(0, dp / 5, 0, 0);
         sound.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
                 .getBoolean("soundOn", true));
         box.addView(sound);
 
+        final android.widget.CheckBox cloudBox = new android.widget.CheckBox(this);
+        cloudBox.setText("下载完直接存入云匣（不进相册，需安装云匣）");
+        cloudBox.setTextSize(13);
+        cloudBox.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("cloudBoxOn", true));
+        box.addView(cloudBox);
+
+        final android.widget.CheckBox playerBox = new android.widget.CheckBox(this);
+        playerBox.setText("用疾风播放器打开云匣视频（需安装播放器）");
+        playerBox.setTextSize(13);
+        playerBox.setChecked(getSharedPreferences("cfg", MODE_PRIVATE)
+                .getBoolean("playerOn", true));
+        box.addView(playerBox);
+
         TextView hint = new TextView(this);
-        hint.setText("下载完成后文件会自动保存到「内部存储/Download/疾风下载」。分段越多不一定越快，服务器限速时 4 段就够。");
+        hint.setText("勾选云匣后，成品直接进「云匣/下载/疾风下载」，不走系统下载目录，相册不会出现。未安装云匣时自动退回「Download/疾风下载」。安装疾风播放器后，点任务「打开」会优先拉起万能播放器；不装播放器则打开云匣。分段并非越多越快，服务器按连接限速时收益最明显。勾选「仅 Wi-Fi」后，移动流量下会自动暂停并保留断点，连回 Wi-Fi 自动续传。");
         hint.setTextSize(12);
-        hint.setPadding(0, dp / 2, 0, 0);
+        hint.setTextColor(getColor(R.color.dim));
+        hint.setPadding(0, dp / 3, 0, dp / 3);
         box.addView(hint);
+        scroll.addView(box);
 
         new AlertDialog.Builder(this)
                 .setTitle("设置")
-                .setView(box)
+                .setView(scroll)
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         int n;
@@ -743,18 +1119,64 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                         }
                         if (n < 1) n = 1;
                         if (n > 16) n = 16;
-                        getSharedPreferences("cfg", MODE_PRIVATE).edit().putInt("segments", n).apply();
+                        int p;
+                        try {
+                            p = Integer.parseInt(parallelInput.getText().toString().trim());
+                        } catch (Exception e) {
+                            p = 2;
+                        }
+                        if (p < 1) p = 1;
+                        if (p > 4) p = 4;
                         long kb = 0;
                         try {
                             kb = Long.parseLong(speedInput.getText().toString().trim());
                         } catch (Exception ignored) {
                         }
                         if (kb < 0) kb = 0;
-                        getSharedPreferences("cfg", MODE_PRIVATE).edit().putLong("speedKb", kb).apply();
-                        DownloadEngine.speedLimit = kb * 1024L;
+                        int retry = 1;
+                        try {
+                            retry = Integer.parseInt(retryInput.getText().toString().trim());
+                        } catch (Exception ignored) {
+                        }
+                        if (retry < 0) retry = 0;
+                        if (retry > 3) retry = 3;
+                        String schStart = scheduleStart.getText().toString().trim();
+                        String schEnd = scheduleEnd.getText().toString().trim();
+                        if (scheduleOn.isChecked()
+                                && (!validClock(schStart) || !validClock(schEnd))) {
+                            toast("定时时间格式不对，请用 HH:mm，例如 00:00、07:00");
+                            return;
+                        }
                         getSharedPreferences("cfg", MODE_PRIVATE).edit()
-                                .putBoolean("soundOn", sound.isChecked()).apply();
-                        setTip(kb <= 0 ? "已保存：不限速" : ("已保存：限速 " + kb + " KB/s，立即生效"));
+                                .putInt("segments", n)
+                                .putBoolean("fastMode", fastMode.isChecked())
+                                .putInt("parallel", p)
+                                .putLong("speedKb", kb)
+                                .putInt("autoRetry", retry)
+                                .putBoolean("wifiOnly", wifiOnly.isChecked())
+                                .putBoolean("scheduleOn", scheduleOn.isChecked())
+                                .putString("scheduleStart", validClock(schStart) ? schStart : "00:00")
+                                .putString("scheduleEnd", validClock(schEnd) ? schEnd : "07:00")
+                                .putBoolean("soundOn", sound.isChecked())
+                                .putBoolean("cloudBoxOn", cloudBox.isChecked())
+                                .putBoolean("playerOn", playerBox.isChecked())
+                                .apply();
+                        DownloadEngine.speedLimit = kb * 1024L;
+                        startService(new Intent(MainActivity.this, DownloadService.class)
+                                .setAction(DownloadService.ACTION_SYNC));
+                        String schText = scheduleOn.isChecked()
+                                ? "，定时 " + schStart + "–" + schEnd : "";
+                        String retryText = retry > 0 ? "，失败重试 " + retry + " 次"
+                                : "，失败不重试";
+                        setTip(kb <= 0
+                                ? ("已保存：" + (fastMode.isChecked() ? "极速 16 段" : n + " 段")
+                                    + "，并发 " + p + " 个任务，不限速"
+                                    + (wifiOnly.isChecked() ? "，仅 Wi-Fi" : "") + schText + retryText)
+                                : ("已保存：" + (fastMode.isChecked() ? "极速 16 段" : n + " 段")
+                                    + "，并发 " + p + " 个任务，限速 " + kb + " KB/s"
+                                    + (wifiOnly.isChecked() ? "，仅 Wi-Fi" : "") + schText + retryText));
+                        refreshCloudLink();
+                        refresh();
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -771,48 +1193,90 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
 
     private void refresh() {
         List<DownloadEngine.Task> tasks = DownloadService.snapshot();
+        if (tasks.isEmpty() && !DownloadService.alive()) {
+            long now = System.currentTimeMillis();
+            if (now - lastServiceKick > 3000) {
+                lastServiceKick = now;
+                startService(new Intent(this, DownloadService.class)
+                        .setAction(DownloadService.ACTION_SYNC));
+            }
+        }
 
-        int activeN = 0, doneN = 0, badN = 0;
+        int activeN = 0, doneN = 0, badN = 0, errN = 0;
         List<DownloadEngine.Task> shown = new ArrayList<>();
         for (DownloadEngine.Task t : tasks) {
             int g = groupOf(t);
             if (g == 0) activeN++;
             else if (g == 1) doneN++;
-            else badN++;
+            else {
+                badN++;
+                if ("error".equals(t.status)) errN++;
+            }
             if (g == group) shown.add(t);
         }
-        // 进行中空了而别的分组有任务时，自动切过去，避免"任务好像不见了"
-        if (group == 0 && activeN == 0) {
+        errorCount = errN;
+        // 首次进入时进行中为空，自动跳到有任务的分组；用户手动切页签后尊重选择。
+        if (autoGroup && group == 0 && activeN == 0) {
             int fallback = doneN > 0 ? 1 : (badN > 0 ? 2 : 0);
             if (fallback != 0) {
                 group = fallback;
+                autoGroup = false;
                 shown.clear();
                 for (DownloadEngine.Task t : tasks) {
                     if (groupOf(t) == group) shown.add(t);
                 }
             }
         }
+        for (DownloadEngine.Task t : tasks) {
+            if ("pending".equals(t.status) || t.queued) {
+                t.queuePosition = DownloadService.queuePosition(t);
+            } else {
+                t.queuePosition = 0;
+            }
+        }
         long sig = 1;
+        sortTasks(shown);
+        sig = sig * 31 + sortMode;
         for (DownloadEngine.Task t : shown) {
-            sig = sig * 31 + t.id.hashCode();
-            sig = sig * 31 + t.status.hashCode();
+            sig = sig * 31 + (t.id == null ? 0 : t.id.hashCode());
+            sig = sig * 31 + (t.status == null ? 0 : t.status.hashCode());
             sig = sig * 31 + t.downloaded;
             sig = sig * 31 + t.total;
+            sig = sig * 31 + (long) t.speed;
+            sig = sig * 31 + (t.filename == null ? 0 : t.filename.hashCode());
+            sig = sig * 31 + (t.publicUri == null ? 0 : t.publicUri.hashCode());
+            sig = sig * 31 + t.finishedAt;
+            sig = sig * 31 + t.createdAt;
+            sig = sig * 31 + (t.queued ? 1 : 0);
+            sig = sig * 31 + t.queuePosition;
+            sig = sig * 31 + (t.error == null ? 0 : t.error.hashCode());
         }
         sig = sig * 31 + group;
         if (sig != lastListSig) {
             lastListSig = sig;
             adapter.setData(shown);
-            tabActive.setText("进行中 " + activeN);
-            tabDone.setText("已完成 " + doneN);
-            tabOther.setText("失败 " + badN);
-            paintTabs();
         }
+        tabActive.setText("进行中 " + activeN);
+        tabDone.setText("已完成 " + doneN);
+        tabOther.setText("失败 " + badN);
+        paintTabs();
+
+        activeCount = 0;
+        resumableCount = 0;
+        pauseableCount = 0;
+        doneCount = doneN;
+        for (DownloadEngine.Task t : tasks) {
+            if ("running".equals(t.status) || "preparing".equals(t.status)) activeCount++;
+            if ("running".equals(t.status) || "preparing".equals(t.status)
+                    || "pending".equals(t.status)) pauseableCount++;
+            if ("paused".equals(t.status) || "error".equals(t.status)) resumableCount++;
+        }
+        paintGlobalControls();
 
         empty.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
         if (shown.isEmpty()) {
             if (group == 0) empty.setText("暂无进行中的任务\n粘贴链接或从浏览器分享过来即可开始");
-            else if (group == 1) empty.setText("还没有已完成的任务\n下载成功后文件会保存在「下载/疾风下载」，点卡片即可播放");
+            else if (group == 1) empty.setText("还没有已完成的任务\n下载成功后文件会保存在「下载/疾风下载」或云匣，点卡片即可查看");
             else empty.setText("没有失败或取消的任务\n解析失败的任务会出现在这里，并附带原因");
         }
 
@@ -845,20 +1309,120 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         }
 
         double total = 0;
-        int running = 0;
+        int waiting = 0;
         for (DownloadEngine.Task t : tasks) {
-            if ("running".equals(t.status)) {
-                total += t.speed;
-                running++;
+            if ("running".equals(t.status)) total += t.speed;
+            else if ("pending".equals(t.status) || t.queued) waiting++;
+        }
+        speed.setText(TaskAdapter.fmtSpeed(total));
+        queueInfo.setText(tasks.isEmpty()
+                ? "0 个任务 · 并发 " + DownloadService.maxParallel()
+                : (tasks.size() + " 个任务 · 活跃 " + activeCount
+                    + " · 并发 " + DownloadService.maxParallel()
+                    + (waiting > 0 ? " · 排队 " + waiting : "")));
+    }
+
+    /** 智能排序：进行中优先，排队按真实位次，其余按最近时间。 */
+    private void sortTasks(List<DownloadEngine.Task> list) {
+        Collections.sort(list, new Comparator<DownloadEngine.Task>() {
+            public int compare(DownloadEngine.Task a, DownloadEngine.Task b) {
+                if (sortMode == 1) {
+                    String x = a.filename == null ? "" : a.filename.toLowerCase();
+                    String y = b.filename == null ? "" : b.filename.toLowerCase();
+                    return x.compareTo(y);
+                }
+                if (sortMode == 2) {
+                    long x = a.total > 0 ? a.total : a.downloaded;
+                    long y = b.total > 0 ? b.total : b.downloaded;
+                    return x == y ? 0 : (x > y ? -1 : 1);
+                }
+                if (sortMode == 3) {
+                    int x = statusRank(a.status);
+                    int y = statusRank(b.status);
+                    return x == y ? 0 : (x < y ? -1 : 1);
+                }
+                if (sortMode == 0 && group == 0) {
+                    int x = smartRank(a);
+                    int y = smartRank(b);
+                    if (x != y) return x < y ? -1 : 1;
+                    if (x == 1) {
+                        // 等待组严格按真实队列位次排，避免“队列第 1 位”反而排在后面。
+                        int qa = a.queuePosition > 0 ? a.queuePosition : Integer.MAX_VALUE;
+                        int qb = b.queuePosition > 0 ? b.queuePosition : Integer.MAX_VALUE;
+                        if (qa != qb) return qa < qb ? -1 : 1;
+                    }
+                }
+                long x = timeForSort(a);
+                long y = timeForSort(b);
+                if (x == y) {
+                    String ia = a.id == null ? "" : a.id;
+                    String ib = b.id == null ? "" : b.id;
+                    return ib.compareTo(ia);
+                }
+                return x > y ? -1 : 1;
             }
-        }
-        if (running > 0) {
-            speed.setText(running + " 个任务下载中 · " + TaskAdapter.fmtSpeed(total));
-        } else if (!tasks.isEmpty()) {
-            speed.setText(tasks.size() + " 个任务");
+        });
+    }
+
+    private static long timeForSort(DownloadEngine.Task t) {
+        if (t.finishedAt > 0) return t.finishedAt;
+        if (t.createdAt > 0) return t.createdAt;
+        return t.savedAt;
+    }
+
+    private static int statusRank(String status) {
+        if ("running".equals(status)) return 0;
+        if ("preparing".equals(status)) return 1;
+        if ("pending".equals(status)) return 2;
+        if ("paused".equals(status)) return 3;
+        if ("error".equals(status)) return 4;
+        if ("done".equals(status)) return 5;
+        return 6;
+    }
+
+    /** 进行中页签的智能顺序：正在跑 > 排队等位 > 已暂停 > 其他。 */
+    private static int smartRank(DownloadEngine.Task t) {
+        if ("running".equals(t.status) || "preparing".equals(t.status)) return 0;
+        if (t.queued || "pending".equals(t.status)) return 1;
+        if ("paused".equals(t.status)) return 2;
+        return 3;
+    }
+
+    private void paintGlobalControls() {
+        if (pauseableCount > 0) {
+            btnPauseAll.setText("全部暂停");
+            btnPauseAll.setTextColor(getColor(R.color.amber));
+            btnPauseAll.setAlpha(1f);
+            btnPauseAll.setEnabled(true);
+        } else if (resumableCount > 0) {
+            btnPauseAll.setText("全部继续");
+            btnPauseAll.setTextColor(getColor(R.color.teal_light));
+            btnPauseAll.setAlpha(1f);
+            btnPauseAll.setEnabled(true);
         } else {
-            speed.setText("");
+            btnPauseAll.setText("全部暂停");
+            btnPauseAll.setTextColor(getColor(R.color.dim2));
+            btnPauseAll.setAlpha(0.45f);
+            btnPauseAll.setEnabled(false);
         }
+        boolean showRetryAll = group == 2;
+        if (showRetryAll) {
+            btnClearDone.setText("全部重试");
+            btnClearDone.setTextColor(getColor(R.color.amber));
+            btnClearDone.setEnabled(errorCount > 0);
+            btnClearDone.setAlpha(errorCount > 0 ? 1f : 0.4f);
+        } else {
+            btnClearDone.setText("清理已完成");
+            btnClearDone.setTextColor(getColor(R.color.dim2));
+            btnClearDone.setEnabled(doneCount > 0);
+            btnClearDone.setAlpha(doneCount > 0 ? 1f : 0.4f);
+        }
+    }
+
+    private void updateSortLabel() {
+        if (btnSort == null) return;
+        String[] labels = {"智能", "文件名", "大小", "状态"};
+        btnSort.setText("排序 · " + labels[Math.max(0, Math.min(labels.length - 1, sortMode))]);
     }
 
     /** 任务归组：0 进行中，1 已完成，2 失败/取消。 */
@@ -871,6 +1435,7 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
     private void switchGroup(int g) {
         if (group == g) return;
         group = g;
+        autoGroup = false;
         adapter.clearSelection();
         selBar.setVisibility(View.GONE);
         refresh();
@@ -881,12 +1446,13 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         for (int i = 0; i < tabs.length; i++) {
             boolean on = i == group;
             if (on) {
-                tabs[i].setBackground(getDrawable(R.drawable.bg_btn_mini));
-                tabs[i].setTextColor(getColor(R.color.teal_light));
+                tabs[i].setBackgroundResource(R.drawable.bg_tab_selected);
+                tabs[i].setTextColor(getColor(R.color.text));
             } else {
-                tabs[i].setBackgroundColor(0x00000000);
+                tabs[i].setBackgroundResource(0);
                 tabs[i].setTextColor(getColor(R.color.dim));
             }
+            tabs[i].setTypeface(null, on ? Typeface.BOLD : Typeface.NORMAL);
         }
     }
 
@@ -903,10 +1469,104 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
     }
 
+    // ------------------------------------------------------------ 云匣联动状态
+    private PackageInfo cloudBoxPackage() {
+        try {
+            return getPackageManager().getPackageInfo("com.yunxia.cloudbox", 0);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void refreshCloudLink() {
+        if (cloudLink == null) return;
+        PackageInfo cb = cloudBoxPackage();
+        boolean on = getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("cloudBoxOn", true);
+        if (cb == null) {
+            cloudLinkTitle.setText("云匣未安装");
+            cloudLinkSub.setText("成品会保存到系统下载目录 Download/疾风下载");
+            cloudLinkAction.setText("说明 ›");
+        } else if (!on) {
+            cloudLinkTitle.setText("云匣联动已关闭");
+            cloudLinkSub.setText("成品会保存到系统下载目录 Download/疾风下载");
+            cloudLinkAction.setText("去开启 ›");
+        } else if (!cloudImportUsable()) {
+            cloudLinkTitle.setText("云匣导入接口不可用");
+            cloudLinkSub.setText("成品会先存系统下载目录；修复后可在任务卡重试迁移");
+            cloudLinkAction.setText("处理 ›");
+        } else {
+            String v = cb.versionName == null ? "" : " · v" + cb.versionName;
+            cloudLinkTitle.setText("云匣联动已开启" + v);
+            cloudLinkSub.setText("成品自动存入 云匣/下载/疾风下载");
+            cloudLinkAction.setText("打开云匣 ›");
+        }
+    }
+
+    /** 云匣装了但版本不对/被冻结时，import provider 可能不存在；这时不能假装联动可用。 */
+    private boolean cloudImportUsable() {
+        try {
+            return getPackageManager().resolveContentProvider(
+                    "com.yunxia.cloudbox.import", 0) != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void onCloudLink() {
+        PackageInfo cb = cloudBoxPackage();
+        if (cb == null) {
+            new AlertDialog.Builder(this)
+                    .setTitle("云匣未安装")
+                    .setMessage("安装云匣后，下载完成的成品会直接存入：\n云匣 / 下载 / 疾风下载\n\n不进系统相册；卸载云匣前请先把重要文件导出。")
+                    .setPositiveButton("知道了", null)
+                    .show();
+            return;
+        }
+        if (!cloudImportUsable()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("云匣导入接口不可用")
+                    .setMessage("已经检测到云匣，但系统找不到保存接口。常见原因是云匣被冻结、没有启动过，或安装的不是配套版本。\n\n"
+                            + "成品不会丢：下载完成后会先保存到系统下载目录，任务卡点「重试」可以再次尝试迁入云匣。\n\n"
+                            + "建议覆盖安装配套云匣 1.3.6，并先打开一次云匣再重试。")
+                    .setPositiveButton("打开云匣", new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface d, int w) {
+                            openCloudBox(null, "下载/疾风下载");
+                        }
+                    })
+                    .setNegativeButton("知道了", null)
+                    .show();
+            return;
+        }
+        boolean on = getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("cloudBoxOn", true);
+        if (!on) {
+            getSharedPreferences("cfg", MODE_PRIVATE).edit().putBoolean("cloudBoxOn", true).apply();
+            refreshCloudLink();
+            toast("云匣联动已开启，后续成品自动存入云匣");
+            return;
+        }
+        openCloudBox(null, "下载/疾风下载");
+    }
+
+    /** 直达云匣：带上 dir/rel，解锁后由云匣定位目录或直接打开成品。 */
+    private void openCloudBox(String rel, String dir) {
+        try {
+            Intent cb = new Intent(Intent.ACTION_MAIN)
+                    .setClassName("com.yunxia.cloudbox", "com.yunxia.cloudbox.ui.LockActivity");
+            cb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (dir != null && dir.length() > 0) cb.putExtra("dir", dir);
+            if (rel != null && rel.length() > 0) cb.putExtra("rel", rel);
+            startActivity(cb);
+        } catch (Exception e) {
+            toast("云匣启动失败，请手动打开云匣");
+        }
+    }
+
     // ------------------------------------------------------------ 卡片操作
     public void onToggle(DownloadEngine.Task t) {
         String action;
-        if ("running".equals(t.status) || "preparing".equals(t.status)) action = DownloadService.ACTION_PAUSE;
+        if (t.queued) action = DownloadService.ACTION_DEQUEUE;
+        else if ("running".equals(t.status) || "preparing".equals(t.status)
+                || "pending".equals(t.status)) action = DownloadService.ACTION_PAUSE;
         else if ("paused".equals(t.status) || "error".equals(t.status)) action = DownloadService.ACTION_RESUME;
         else return;
         startService(new Intent(this, DownloadService.class).setAction(action).putExtra(DownloadService.EXTRA_ID, t.id));
@@ -962,7 +1622,223 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
                 .putExtra(DownloadService.EXTRA_FILE, withFile));
     }
 
+    // ------------------------------------------------------------ 任务详情 / 更多操作
+    public void onMore(final DownloadEngine.Task t) {
+        final ArrayList<String> labels = new ArrayList<>();
+        final ArrayList<Integer> acts = new ArrayList<>();
+        labels.add("任务详情");
+        acts.add(0);
+        if (t.url != null && t.url.length() > 0) {
+            labels.add("复制下载链接");
+            acts.add(1);
+        }
+        boolean canToggle = "running".equals(t.status) || "preparing".equals(t.status)
+                || "pending".equals(t.status) || "paused".equals(t.status)
+                || "error".equals(t.status);
+        if (canToggle) {
+            if (t.queued) labels.add("取消排队");
+            else if ("paused".equals(t.status)) labels.add("继续下载");
+            else if ("error".equals(t.status)) labels.add("重试下载");
+            else labels.add("暂停下载");
+            acts.add(2);
+        }
+        if (t.queued || "pending".equals(t.status) || "paused".equals(t.status)
+                || "error".equals(t.status)) {
+            labels.add("优先下载（插到队首）");
+            acts.add(3);
+        }
+        if (!"done".equals(t.status) && !"canceled".equals(t.status)) {
+            labels.add("任务限速");
+            acts.add(7);
+        }
+        if ("done".equals(t.status)) {
+            labels.add(isMedia(t.filename) ? "播放文件" : "打开文件");
+            acts.add(4);
+        }
+        if ("done".equals(t.status) || "error".equals(t.status) || "canceled".equals(t.status)) {
+            labels.add("用原链接重新下载");
+            acts.add(5);
+        }
+        labels.add("done".equals(t.status) || "canceled".equals(t.status) ? "删除任务" : "取消任务");
+        acts.add(6);
+
+        new AlertDialog.Builder(this)
+                .setTitle("任务操作")
+                .setItems(labels.toArray(new CharSequence[0]), new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        int act = acts.get(which);
+                        if (act == 0) showTaskDetail(t);
+                        else if (act == 1) copyTaskUrl(t);
+                        else if (act == 2) onToggle(t);
+                        else if (act == 3) {
+                            startService(new Intent(MainActivity.this, DownloadService.class)
+                                    .setAction(DownloadService.ACTION_PRIORITIZE)
+                                    .putExtra(DownloadService.EXTRA_ID, t.id));
+                            setTip("已把「" + t.filename + "」插到队首");
+                            refresh();
+                        } else if (act == 4) onOpen(t);
+                        else if (act == 5) {
+                            addToQueue(t.url, t.referer, t.cookie);
+                        } else if (act == 7) {
+                            showTaskLimit(t);
+                        } else if (act == 6) {
+                            if ("done".equals(t.status) || "canceled".equals(t.status)) onDelete(t);
+                            else onCancel(t);
+                        }
+                    }
+                })
+                .setNegativeButton("关闭", null)
+                .show();
+    }
+
+    private void copyTaskUrl(DownloadEngine.Task t) {
+        if (t.url == null || t.url.length() == 0) return;
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("download_url", t.url));
+        toast("下载链接已复制");
+    }
+
+    /** 任务级限速：只影响这一条任务，和全局限速同时生效时取更小值。 */
+    private void showTaskLimit(final DownloadEngine.Task t) {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setSingleLine(true);
+        input.setHint("KB/s，0 = 不限");
+        input.setText(String.valueOf(Math.max(0, t.limit / 1024)));
+        new AlertDialog.Builder(this)
+                .setTitle("任务限速")
+                .setMessage("只限制「" + t.filename + "」这一条任务；填 0 取消限速。运行中修改也会立即生效。")
+                .setView(input)
+                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        long kb = 0;
+                        try {
+                            kb = Long.parseLong(input.getText().toString().trim());
+                        } catch (Exception ignored) {
+                        }
+                        if (kb < 0) kb = 0;
+                        startService(new Intent(MainActivity.this, DownloadService.class)
+                                .setAction(DownloadService.ACTION_LIMIT)
+                                .putExtra(DownloadService.EXTRA_ID, t.id)
+                                .putExtra(DownloadService.EXTRA_LIMIT_KB, kb));
+                        t.limit = kb * 1024L;
+                        setTip(kb <= 0 ? "已取消该任务限速"
+                                : "已把该任务限速为 " + kb + " KB/s");
+                        refresh();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showTaskDetail(DownloadEngine.Task t) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("文件名\n").append(t.filename == null ? "—" : t.filename).append("\n\n");
+        sb.append("状态\n").append(statusText(t));
+        if (t.queued) {
+            int p = DownloadService.queuePosition(t);
+            sb.append(" · 队列第 ").append(p > 0 ? p : 1)
+                    .append(" 位（并发上限 ").append(DownloadService.maxParallel()).append("）");
+        }
+        sb.append("\n\n");
+        if (t.total > 0) {
+            sb.append("大小\n").append(TaskAdapter.fmtSize(t.total)).append("（")
+                    .append(TaskAdapter.fmtSize(t.downloaded)).append(" 已下载，")
+                    .append(t.percent()).append("%）\n\n");
+        } else if (t.downloaded > 0) {
+            sb.append("大小\n已下载 ").append(TaskAdapter.fmtSize(t.downloaded)).append("，总量待确认\n\n");
+        } else {
+            sb.append("大小\n未知\n\n");
+        }
+        if ("running".equals(t.status)) {
+            sb.append("速度\n").append(TaskAdapter.fmtSpeed(t.speed));
+            String eta = TaskAdapter.fmtEta(t.total - t.downloaded, t.speed);
+            if (eta.length() > 0) sb.append(" · ").append(eta);
+            sb.append("\n\n");
+        }
+        if (t.limit > 0) {
+            sb.append("任务限速\n").append(t.limit / 1024).append(" KB/s\n\n");
+        }
+        if (!t.segments.isEmpty()) {
+            sb.append("连接\n");
+            if (t.supportsRange) {
+                sb.append(t.segmentsCount).append(" 段并发 · 活跃 ")
+                        .append(t.activeSegments()).append(" 段");
+            } else {
+                sb.append("单流下载（服务器不支持分段）");
+            }
+            sb.append("\n\n");
+        }
+        sb.append("来源\n").append(t.host());
+        if (t.url != null && t.url.length() > 0) {
+            sb.append("\n").append(t.url);
+        }
+        sb.append("\n\n保存位置\n").append(whereText(t)).append("\n\n");
+        sb.append("添加时间\n");
+        if (t.createdAt > 0) sb.append(TaskAdapter.fmtWhen(t.createdAt));
+        else sb.append("较早记录（未保存添加时间）");
+        if (t.finishedAt > 0) {
+            sb.append("\n\n完成时间\n").append(TaskAdapter.fmtWhen(t.finishedAt));
+            if (t.createdAt > 0 && t.finishedAt > t.createdAt) {
+                long sec = (t.finishedAt - t.createdAt) / 1000;
+                sb.append("（用时 ").append(elapsedText(sec)).append("）");
+            }
+        }
+        if (t.savedAt > 0) {
+            sb.append("\n\n最近状态更新\n").append(TaskAdapter.fmtWhen(t.savedAt));
+        }
+        if (t.error != null && t.error.length() > 0) {
+            sb.append("\n\n失败原因\n").append(t.error);
+        }
+
+        TextView tv = new TextView(this);
+        tv.setText(sb.toString());
+        tv.setTextSize(13);
+        tv.setTextColor(getColor(R.color.text));
+        tv.setTextIsSelectable(true);
+        tv.setLineSpacing(0, 1.25f);
+        int pad = (int) (18 * getResources().getDisplayMetrics().density);
+        tv.setPadding(pad, pad / 2, pad, pad / 2);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle("任务详情")
+                .setView(sv)
+                .setPositiveButton("关闭", null)
+                .setNeutralButton("复制链接", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        copyTaskUrl(t);
+                    }
+                })
+                .show();
+    }
+
+    private String whereText(DownloadEngine.Task t) {
+        if ("done".equals(t.status)) {
+            if (t.publicUri == null || t.publicUri.length() == 0) return "尚未发布到下载目录";
+            if (t.publicUri.startsWith("cloudbox:")) {
+                String rel = t.publicUri.substring("cloudbox:".length());
+                return "云匣 · " + rel;
+            }
+            if (t.publicUri.startsWith("folder:")) {
+                return "下载/疾风下载/" + t.publicUri.substring("folder:".length());
+            }
+            return "系统下载目录 / 疾风下载 / " + t.filename;
+        }
+        if (t.btMulti) return "完成后发布整个目录到「下载/疾风下载」";
+        return "下载中临时文件；完成后自动保存到「下载/疾风下载」或云匣";
+    }
+
+    private static String elapsedText(long sec) {
+        if (sec < 60) return Math.max(0, sec) + " 秒";
+        long min = sec / 60;
+        if (min < 60) return min + " 分 " + (sec % 60) + " 秒";
+        long hour = min / 60;
+        return hour + " 时 " + (min % 60) + " 分";
+    }
+
     private String statusText(DownloadEngine.Task t) {
+        if (t.queued) return "排队中";
         if ("done".equals(t.status)) return "已完成";
         if ("paused".equals(t.status)) return "已暂停";
         if ("error".equals(t.status)) return "出错";
@@ -970,6 +1846,65 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         if ("running".equals(t.status)) return "下载中";
         if ("preparing".equals(t.status)) return "解析中";
         return "等待开始";
+    }
+
+    private boolean playerOn() {
+        if (!getSharedPreferences("cfg", MODE_PRIVATE).getBoolean("playerOn", true)) return false;
+        try {
+            getPackageManager().getPackageInfo("com.jifeng.player", 0);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 云匣 1.2.0 起才有给播放器用的只读 Provider。 */
+    private boolean cloudBoxPlayerReady() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager()
+                    .getPackageInfo("com.yunxia.cloudbox", 0);
+            return pi.versionCode >= 9;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private int playerCode() {
+        try {
+            return getPackageManager().getPackageInfo("com.jifeng.player", 0).versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private boolean openCloudInPlayer(DownloadEngine.Task t, String rel) {
+        try {
+            // 多文件种子：目录结构交给播放器首页展示（1.4.0 起支持 dir）。
+            if (t.btMulti) {
+                if (playerCode() < 5) return false;
+                Intent folder = new Intent(Intent.ACTION_MAIN);
+                folder.setClassName("com.jifeng.player", "com.jifeng.player.MainActivity");
+                folder.putExtra("dir", rel);
+                folder.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(folder);
+                return true;
+            }
+            if (!isMedia(t.filename)) return false;
+            // 单文件：从播放器的公开首页进入，再由它内部拉起播放页。
+            // 不能直接显式启动 PlayerActivity——它未导出，外部启动会被系统拒绝。
+            if (playerCode() < 6) return false;
+            Intent play = new Intent(Intent.ACTION_MAIN);
+            play.setClassName("com.jifeng.player", "com.jifeng.player.MainActivity");
+            play.putExtra("rel", rel);
+            play.putExtra("title", t.filename);
+            play.putExtra("autoplay", true);
+            play.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(play);
+            return true;
+        } catch (Exception e) {
+            toast("万能播放器启动失败，改用云匣打开");
+            return false;
+        }
     }
 
     public void onOpen(DownloadEngine.Task t) {
@@ -1013,6 +1948,19 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         }
         if (t.publicUri.startsWith("folder:")) {
             toast("已保存到「下载/疾风下载/" + t.publicUri.substring(7) + "」，用文件管理器查看");
+            return;
+        }
+        if (t.publicUri.startsWith("cloudbox:")) {
+            String rel = t.publicUri.substring("cloudbox:".length());
+            if (playerOn() && cloudBoxPlayerReady() && openCloudInPlayer(t, rel)) return;
+            toast("已存入云匣「" + rel + "」，正在打开云匣定位");
+            if (t.btMulti) {
+                openCloudBox(null, rel);
+            } else {
+                int cut = rel.lastIndexOf('/');
+                String dir = cut > 0 ? rel.substring(0, cut) : "下载/疾风下载";
+                openCloudBox(rel, dir);
+            }
             return;
         }
         if (isAsf(t.filename)) {
@@ -1139,9 +2087,33 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         if (count > 0) {
             selBar.setVisibility(View.VISIBLE);
             selCount.setText(getString(R.string.sel_title, count));
+            if (btnSelectAll != null) {
+                btnSelectAll.setText(adapter.isAllSelected() ? "取消全选" : "全选");
+            }
         } else {
             selBar.setVisibility(View.GONE);
+            if (btnSelectAll != null) btnSelectAll.setText("全选");
         }
+    }
+
+    private void retryAllFailed() {
+        if (errorCount <= 0) {
+            toast("没有可重试的失败任务");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("重试全部失败")
+                .setMessage("将重新解析并入队 " + errorCount + " 个失败任务，已下载的分段会尽量续传。")
+                .setPositiveButton("全部重试", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        startService(new Intent(MainActivity.this, DownloadService.class)
+                                .setAction(DownloadService.ACTION_RETRY_FAILED));
+                        setTip("正在重试 " + errorCount + " 个失败任务…");
+                        refresh();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     public void onBatchPause(List<String> ids) {
@@ -1152,6 +2124,27 @@ public class MainActivity extends Activity implements TaskAdapter.Actions {
         startService(i);
         adapter.clearSelection();
         selBar.setVisibility(View.GONE);
+        refresh();
+    }
+
+    public void onBatchResume(List<String> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        int resumable = 0;
+        for (DownloadEngine.Task t : DownloadService.snapshot()) {
+            if (t.id != null && ids.contains(t.id)
+                    && ("paused".equals(t.status) || "error".equals(t.status))) resumable++;
+        }
+        if (resumable == 0) {
+            toast("选中的任务里没有可继续或可重试的任务");
+            return;
+        }
+        Intent i = new Intent(this, DownloadService.class)
+                .setAction(DownloadService.ACTION_BATCH_RESUME)
+                .putStringArrayListExtra(DownloadService.EXTRA_IDS, new ArrayList<>(ids));
+        startService(i);
+        adapter.clearSelection();
+        selBar.setVisibility(View.GONE);
+        setTip("已提交 " + resumable + " 个任务继续下载");
         refresh();
     }
 

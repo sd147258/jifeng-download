@@ -1,0 +1,10 @@
+import io, os
+s=io.open('rebalance_server.py',encoding='utf-8').read()
+s=s.replace('PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8770','PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8794')
+s=s.replace('SIZE = 8 * 1024 * 1024','SIZE = 7608204')
+s=s.replace('RATE_FAST = 320 * 1024','RATE_FAST = 120 * 1024')
+s=s.replace('RATE_SLOW = 30 * 1024','RATE_SLOW = 120 * 1024')
+s=s.replace('return RATE_SLOW if n == 8 else RATE_FAST','return RATE_FAST')
+s=s.replace('"mix.bin"','"long.mp4"')
+io.open('slow_long_server.py','w',encoding='utf-8').write(s)
+print('ok')

@@ -12,7 +12,9 @@ $JAVA_HOME = if ($env:JAVA_HOME) { $env:JAVA_HOME } else { "C:\Program Files\Ecl
 $JAVAC = "$JAVA_HOME\bin\javac.exe"
 $JAR = "$JAVA_HOME\bin\jar.exe"
 $KEYTOOL = "$JAVA_HOME\bin\keytool.exe"
-$PY = (Get-Command py).Source
+$PY = (Get-Command py -ErrorAction SilentlyContinue).Source
+if (-not $PY) { $PY = (Get-Command python -ErrorAction SilentlyContinue).Source }
+if (-not $PY) { throw "python not found" }
 # 签名口令走环境变量；本地开发默认口令只在本地 dev keystore 上有效。
 $KS_PASS = if ($env:JIFENG_KS_PASS) { $env:JIFENG_KS_PASS } else { "dev-only-change-me" }
 $KS_DNAME = if ($env:JIFENG_KS_DNAME) { $env:JIFENG_KS_DNAME } else { "CN=Jifeng Download Dev, O=Jifeng, C=CN" }
@@ -58,8 +60,13 @@ Write-Host "5/7 inject classes.dex"
 if ($LASTEXITCODE -ne 0) { throw "dex inject failed" }
 
 Write-Host "5.5/7 inject jni libs"
-& $PY "$PSScriptRoot\tools\add_jni.py" "$BUILD\unsigned.apk" "$PSScriptRoot\jni" "$BUILD\withlib.apk"
-if ($LASTEXITCODE -ne 0) { throw "jni inject failed" }
+if (Test-Path "$PSScriptRoot\jni") {
+    & $PY "$PSScriptRoot\tools\add_jni.py" "$BUILD\unsigned.apk" "$PSScriptRoot\jni" "$BUILD\withlib.apk"
+    if ($LASTEXITCODE -ne 0) { throw "jni inject failed" }
+} else {
+    Write-Host "jni/ not found; skip native libs (HLS will fall back to MediaExtractor)"
+    Copy-Item "$BUILD\unsigned.apk" "$BUILD\withlib.apk" -Force
+}
 
 Write-Host "6/7 zipalign"
 & "$BT\zipalign.exe" -f 4 "$BUILD\withlib.apk" "$BUILD\aligned.apk"

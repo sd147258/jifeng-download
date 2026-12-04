@@ -52,6 +52,57 @@ public class Wmv {
         return new File(binPath(c)).exists();
     }
 
+    /**
+     * m3u8 的 TS/fMP4 拼接件用内置 ffmpeg 原流复制成 MP4。
+     * 比 MediaExtractor+MediaMuxer 更耐大文件：不会在 1 GB 左右或大关键帧处
+     * 提前停读，也能正确处理分片 PTS 不连续。失败返回 false，调用方再兜底。
+     */
+    public static boolean remuxToMp4(Context ctx, File in, File out) {
+        if (!available(ctx) || in == null || !in.exists() || in.length() == 0) return false;
+        List<String> cmd = new ArrayList<String>();
+        cmd.add(binPath(ctx));
+        cmd.add("-y");
+        cmd.add("-hide_banner");
+        cmd.add("-loglevel");
+        cmd.add("error");
+        cmd.add("-i");
+        cmd.add(in.getAbsolutePath());
+        cmd.add("-map");
+        cmd.add("0:v:0");
+        cmd.add("-map");
+        cmd.add("0:a:0?");
+        cmd.add("-c");
+        cmd.add("copy");
+        cmd.add("-max_muxing_queue_size");
+        cmd.add("4096");
+        cmd.add(out.getAbsolutePath());
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.redirectErrorStream(true);
+            pb.environment().put("LD_LIBRARY_PATH", ctx.getApplicationInfo().nativeLibraryDir);
+            pb.environment().put("HOME", ctx.getCacheDir().getAbsolutePath());
+            Process p = pb.start();
+            StringBuilder log = new StringBuilder();
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(p.getInputStream(), "UTF-8"));
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (log.length() < 4000) log.append(line).append('\n');
+            }
+            r.close();
+            int code = p.waitFor();
+            if (code != 0 && log.length() > 0) {
+                DownloadEngine.lastFfmpegLog = log.toString();
+                Log.e("JfM3u8", "ffmpeg remux exit=" + code + " " + log);
+            }
+            return code == 0 && out.exists() && out.length() > 0;
+        } catch (Throwable e) {
+            DownloadEngine.lastFfmpegLog = friendly(e);
+            Log.e("JfM3u8", "ffmpeg remux failed: " + friendly(e));
+            return false;
+        }
+    }
+
     /** 后台转码；srcUri 可以是 content:// 也可以是 file://。 */
     public static void convert(final Context ctx, final String srcUri, final String displayName,
                                final Listener l) {

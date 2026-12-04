@@ -53,6 +53,8 @@ public class BtDownloader {
     private long lastFire;
     private long speedBytes;
     private long speedAt;
+    private long lastSave;
+    private long lastSaveBytes;
 
     public BtDownloader(DownloadEngine engine, DownloadEngine.Task t) {
         this.engine = engine;
@@ -220,16 +222,17 @@ public class BtDownloader {
         }
         t.btMulti = info.files.size() > 1;
         if (t.btMulti && info.name.length() > 0) t.filename = clean(info.name);
+        long resumeHint = t.downloaded;
         t.total = info.length;
         t.downloaded = 0;
         t.ext = "";
         tone();
 
-        download(m, info, peers);
+        download(m, info, peers, resumeHint);
     }
 
     // ------------------------------------------------------------ 下载整片
-    private void download(Magnet m, Info info, LinkedHashSet<String> peers) throws Exception {
+    private void download(Magnet m, Info info, LinkedHashSet<String> peers, long resumeHint) throws Exception {
         int pieceLen = (int) info.pieceLength;
         int count = info.pieceCount;
         // 单文件种子直接写任务文件；多文件种子建一个同名目录，按种子里的相对路径落盘
@@ -246,6 +249,13 @@ public class BtDownloader {
         }
         curHandles.clear();
         prepareFiles(info);
+        // 真正的分片级续传：只信 SHA1 校验通过的 piece。没有位图状态时逐片读回验证，
+        // 通过的不再向 peer 请求，避免 3.31 每次从 idx=0 重下整片。
+        boolean[] have = new boolean[count];
+        long already = verifyExisting(info, pieceLen, have, resumeHint);
+        t.downloaded = already;
+        if (already > 0) log("resume verified=" + already + " bytes, pieces=" + have.length);
+        tone();
         List<String> peerList = new ArrayList<String>(peers);
         Peer live = null;
         int idx = 0;
@@ -256,6 +266,10 @@ public class BtDownloader {
                     log("stop-return outer");
                     tone();
                     return;
+                }
+                if (have[idx]) {
+                    idx++;
+                    continue;
                 }
                 if (live == null) {
                     if (peerList.isEmpty()) {
@@ -307,6 +321,7 @@ public class BtDownloader {
                         throw new IOException("piece " + idx + " 校验不通过");
                     }
                     writeAt((long) idx * pieceLen, piece);
+                    have[idx] = true;
                     if (idx % 5 == 0) log("piece " + idx + "/" + count + " downloaded=" + t.downloaded);
                     idx++;
                 } catch (Throwable e) {
@@ -338,6 +353,49 @@ public class BtDownloader {
     }
 
     // ------------------------------------------------------------ 按文件布局写入
+    /**
+     * 用种子里的 SHA1 逐片校验本地已有内容；只有校验通过的分片才计入进度。
+     * 没有位图文件，但比“从 idx=0 全量重下”可靠：坏片会被重下，好片不会重复请求。
+     */
+    private long verifyExisting(Info info, int pieceLen, boolean[] have, long hint) {
+        if (hint <= 0) return 0;
+        long total = 0;
+        for (int idx = 0; idx < have.length; idx++) {
+            if (t.stop) break;
+            int size = Math.min(pieceLen, (int) (info.length - (long) idx * pieceLen));
+            if (size <= 0) continue;
+            try {
+                byte[] piece = readAt((long) idx * pieceLen, size);
+                if (info.match(idx, piece)) {
+                    have[idx] = true;
+                    total += size;
+                    t.downloaded = total;
+                    tone();
+                }
+            } catch (Throwable e) {
+                log("verify skip " + idx + ": " + e);
+            }
+        }
+        return total;
+    }
+
+    private byte[] readAt(long off, int len) throws java.io.IOException {
+        byte[] data = new byte[len];
+        int done = 0;
+        while (done < len) {
+            long at = off + done;
+            FileEnt fe = curInfo.files.get(fileAt(at));
+            long inFile = at - fe.start;
+            int n = (int) Math.min((long) (len - done), fe.length - inFile);
+            if (n <= 0) throw new java.io.IOException("读取位置越界");
+            RandomAccessFile r = handle(fe);
+            r.seek(inFile);
+            r.readFully(data, done, n);
+            done += n;
+        }
+        return data;
+    }
+
     private void prepareFiles(Info info) throws java.io.IOException {
         for (FileEnt fe : info.files) {
             java.io.File f = new java.io.File(curRoot, fe.path);
@@ -419,6 +477,17 @@ public class BtDownloader {
                 engine.btFire(t);
             } catch (Throwable e) {
                 log("fire fail: " + e);
+            }
+        }
+        // BT 也按时间和字节双阈值落盘：进程被杀后能带上“已校验字节”重新启动，
+        // 再配合 verifyExisting 的分片 SHA1 校验，不必从 idx=0 重来。
+        if (now - lastSave > 3000 && t.downloaded - lastSaveBytes > 512 * 1024) {
+            lastSave = now;
+            lastSaveBytes = t.downloaded;
+            try {
+                engine.save(t);
+            } catch (Throwable e) {
+                log("save fail: " + e);
             }
         }
     }
@@ -809,8 +878,9 @@ public class BtDownloader {
         if (path == null) return "";
         StringBuilder sb = new StringBuilder();
         for (String seg : path.replace('\\', '/').split("/")) {
+            if (seg == null || seg.length() == 0 || ".".equals(seg) || "..".equals(seg)) continue;
             String s = clean(seg);
-            if (s.length() == 0 || s.equals(".")) continue;
+            if (s.length() == 0) continue;
             if (sb.length() > 0) sb.append('/');
             sb.append(s);
         }
@@ -819,11 +889,8 @@ public class BtDownloader {
 
     /** 种子名可能带 / 或 .. 之类，落盘前统一清洗。 */
     static String clean(String name) {
-        if (name == null) return "";
-        String n = name.replace('\\', '_').replace('/', '_').replace("..", "_").trim();
-        if (n.length() == 0) return "";
-        if (n.length() > 120) n = n.substring(0, 120);
-        return n;
+        if (name == null || name.trim().length() == 0) return "";
+        return FileNameUtil.clean(name);
     }
 
     // ------------------------------------------------------------ 小工具

@@ -4,6 +4,7 @@ import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -114,6 +115,51 @@ public class LocalStreamServer {
         }
     }
 
+    /** 这一小段本地还没下到，但源站支持 Range，就直接向源站取流喂给播放器。 */
+    private boolean canDirectFetch(DownloadEngine.Task t) {
+        return t != null && "file".equals(t.kind) && t.supportsRange && t.total > 0
+                && t.url != null && (t.url.startsWith("http://") || t.url.startsWith("https://"));
+    }
+
+    /**
+     * 播放优先直取：只抓 2 MB 一个窗口，按顺序写给播放器；下一轮先看本地进度是否追上，
+     * 没追上再抓下一窗。带宽会有一份重复，但用户拖到未下载区域时能立刻出画面。
+     */
+    private long serveDirect(DownloadEngine.Task t, OutputStream out, long origin, long end,
+                             long pos, byte[] buf) {
+        long want = Math.min(end - pos + 1, 2L * 1024 * 1024);
+        if (want <= 0) return 0;
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(t.url).openConnection();
+            c.setConnectTimeout(8000);
+            c.setReadTimeout(15000);
+            c.setRequestProperty("Range", "bytes=" + origin + "-" + (origin + want - 1));
+            if (t.referer != null && t.referer.length() > 0) c.setRequestProperty("Referer", t.referer);
+            if (t.cookie != null && t.cookie.length() > 0) c.setRequestProperty("Cookie", t.cookie);
+            if (t.ua != null && t.ua.length() > 0) c.setRequestProperty("User-Agent", t.ua);
+            c.setRequestProperty("Accept-Encoding", "identity");
+            int code = c.getResponseCode();
+            if (code != 206 && !(code == 200 && origin == 0)) return 0;
+            InputStream in = c.getInputStream();
+            long sent = 0;
+            while (sent < want) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, want - sent));
+                if (n <= 0) break;
+                out.write(buf, 0, n);
+                out.flush();
+                sent += n;
+            }
+            Log.i("JfStream", "direct origin=" + origin + " bytes=" + sent);
+            return sent;
+        } catch (Exception e) {
+            Log.i("JfStream", "direct fail origin=" + origin + " " + e.getClass().getSimpleName() + " " + e.getMessage());
+            return 0;
+        } finally {
+            if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+        }
+    }
+
     private void serve(Socket s) {
         OutputStream out = null;
         StreamSource src = null;
@@ -219,6 +265,7 @@ public class LocalStreamServer {
             long pos = from;
             long waitSince = 0;
             long served = 0;
+            boolean directActive = false;
             byte[] buf = new byte[64 * 1024];
             while (pos <= end) {
                 long origin = pos;
@@ -238,16 +285,30 @@ public class LocalStreamServer {
                 if (origin >= ready) {
                     if ("done".equals(t.status) || "error".equals(t.status)
                             || "canceled".equals(t.status)) break;
-                    // 数据没追上：最多等 6 秒，再等下去播放器只会干挂到超时。
-                    // 主动断开让它立刻报错，播放器会自动重连（届时有新数据可用）。
-                    if (waitSince == 0) waitSince = System.currentTimeMillis();
-                    else if (System.currentTimeMillis() - waitSince > 6000) break;
+                    long now = System.currentTimeMillis();
+                    if (waitSince == 0) waitSince = now;
+                    // 下载追上播放位置通常只差几十毫秒，先给本地进度 800ms；追不上就直接向源站
+                    // 拉这一小段（播放优先），避免"拖进度条到没下到的地方"只能干等。
+                    if ((directActive || now - waitSince >= 800) && canDirectFetch(t)) {
+                        long got = serveDirect(t, out, origin, end, pos, buf);
+                        if (got > 0) {
+                            pos += got;
+                            served += got;
+                            waitSince = 0;
+                            directActive = true;
+                            continue;
+                        }
+                    }
+                    directActive = false;
+                    // 直接取流也失败：再等 12 秒，仍然没有就断开让播放器重连（它会回到原位置续播）。
+                    if (now - waitSince > 12000) break;
                     try {
                         Thread.sleep(120);
                     } catch (Exception ignored) {
                     }
                     continue;
                 }
+                directActive = false;
                 waitSince = 0;
                 long n = Math.min(buf.length, Math.min(end - pos + 1, ready - origin));
                 if (fs != null && pos < fs.insertAt && pos + n > fs.insertAt) {

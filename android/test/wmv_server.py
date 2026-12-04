@@ -36,6 +36,18 @@ if os.path.exists(REAL):
         ROUTES["/real.wmv"] = ("video/x-ms-wmv", f.read())
     print("real wmv loaded %d bytes" % os.path.getsize(REAL), flush=True)
 
+BIG_MP4 = os.path.join(HERE, "big.mp4")
+if os.path.exists(BIG_MP4):
+    with open(BIG_MP4, "rb") as f:
+        ROUTES["/big.mp4"] = ("video/mp4", f.read())
+    print("big mp4 loaded %d bytes" % os.path.getsize(BIG_MP4), flush=True)
+
+REAL_MP4 = os.path.join(HERE, "real_conv.mp4")
+if os.path.exists(REAL_MP4):
+    with open(REAL_MP4, "rb") as f:
+        ROUTES["/real.mp4"] = ("video/mp4", f.read())
+    print("real mp4 loaded %d bytes" % os.path.getsize(REAL_MP4), flush=True)
+
 REAL_WMA = os.path.join(HERE, "real.wma")
 if os.path.exists(REAL_WMA):
     with open(REAL_WMA, "rb") as f:

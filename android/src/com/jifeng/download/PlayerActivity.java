@@ -42,6 +42,8 @@ public class PlayerActivity extends Activity {
     private TextView hud;
     private int seekFrom;
     private int seekTo;
+    /** 边下边播断线重连后要回到的位置（毫秒），避免每次缓冲都从头播。 */
+    private int streamResumeMs = 0;
     private boolean seeking;
     private long touchDownAt;
 
@@ -237,9 +239,11 @@ public class PlayerActivity extends Activity {
                 int dur = video.getDuration();
                 seek.setMax(dur > 0 ? dur : 1);
                 long saved = pref.getLong(posKey, 0);
-                if (saved > 3000 && dur > 0 && saved < dur - 2000) {
-                    video.seekTo((int) saved);
-                    clock.setText(fmt((int) saved) + " / " + fmt(dur));
+                int resume = streamResumeMs > 0 ? streamResumeMs : (int) saved;
+                if (resume > 3000 && dur > 0 && resume < dur - 2000) {
+                    video.seekTo(resume);
+                    clock.setText(fmt(resume) + " / " + fmt(dur));
+                    seek.setProgress(resume);
                 } else {
                     clock.setText("0:00 / " + fmt(dur));
                 }
@@ -264,7 +268,14 @@ public class PlayerActivity extends Activity {
         });
         video.setOnErrorListener(new MediaPlayer.OnErrorListener() {
             public boolean onError(MediaPlayer mp, int what, int extra) {
-                if (isStream && streamRetries < 5) {
+                if (isStream) {
+                    try {
+                        int at = video.getCurrentPosition();
+                        if (at > 0) streamResumeMs = at;
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (isStream && streamRetries < 15) {
                     retryStream();
                     return true;
                 }
@@ -291,6 +302,7 @@ public class PlayerActivity extends Activity {
             return;
         }
         try {
+            Log.i("JfPlay", "setVideoURI " + uriText);
             video.setVideoURI(Uri.parse(uriText));
             video.requestFocus();
         } catch (Exception e) {
@@ -324,7 +336,7 @@ public class PlayerActivity extends Activity {
         failMsg.setText("网络较慢，正在缓冲…（第 " + streamRetries + " 次）\n"
                 + "下载追上播放进度后会自动继续。");
         ctrlBar.setVisibility(View.VISIBLE);
-        final long delay = 3000L + 2000L * streamRetries;
+        final long delay = Math.min(10000L, 2500L + 1500L * streamRetries);
         handler.postDelayed(new Runnable() {
             public void run() {
                 if (isFinishing()) return;
@@ -612,6 +624,10 @@ public class PlayerActivity extends Activity {
     static String fmt(int ms) {
         if (ms < 0) ms = 0;
         int s = ms / 1000;
-        return String.format(Locale.US, "%d:%02d", s / 60, s % 60);
+        int h = s / 3600;
+        int m = (s % 3600) / 60;
+        int sec = s % 60;
+        if (h > 0) return String.format(Locale.US, "%d:%02d:%02d", h, m, sec);
+        return String.format(Locale.US, "%d:%02d", m, sec);
     }
 }

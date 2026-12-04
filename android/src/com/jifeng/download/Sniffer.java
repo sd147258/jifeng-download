@@ -80,6 +80,7 @@ public class Sniffer {
         public int m3u8Rank;              // m3u8 候选可信度，用于和 MP4 候选比较
         public String seedUrl = "";       // 原始输入链接
         public String finalUrl = "";      // 跳转落地后的最终 URL
+        public String pageTitle = "";     // 页面原标题，用于给下载文件起名
         public int bodyLen;               // 落地页正文长度（字符）
         public final List<String> hops = new ArrayList<>(); // 跳转链路，便于定位环节
     }
@@ -122,6 +123,14 @@ public class Sniffer {
     private static final Pattern OG_VIDEO_RE = Pattern.compile(
             "<meta[^>]+(?:property|name)=[\"'](?:og:video(?::url|:secure_url)?|twitter:player:stream)[\"'][^>]+content=[\"']([^\"']+)[\"']",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern PAGE_TITLE_RE = Pattern.compile(
+            "<title[^>]*>(.*?)</title>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern OG_TITLE_RE = Pattern.compile(
+            "<meta[^>]+(?:property|name)=[\"'](?:og:title|twitter:title)[\"'][^>]+content=[\"']([^\"']*)[\"']",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern OG_TITLE_REV_RE = Pattern.compile(
+            "<meta[^>]+content=[\"']([^\"']*)[\"'][^>]+(?:property|name)=[\"'](?:og:title|twitter:title)[\"']",
+            Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
     private static final Pattern VIDEO_TAG_RE = Pattern.compile(
             "<(?:video|source)[^>]+(?:src|data-src|data-url)\\s*=\\s*[\"']([^\"']+)[\"']",
             Pattern.CASE_INSENSITIVE);
@@ -421,7 +430,25 @@ public class Sniffer {
      * 再用品类、分辨率、广告/预览/缩略图特征做加权；普通正文里的裸链接只作低分兜底。
      * 图片、封面、字幕、网页地址一律不进候选；m3u8 单独收集并和 MP4 比较可信度。
      */
+    private static String extractPageTitle(String body, String pageUrl) {
+        if (body == null || body.length() == 0) return "";
+        Matcher og = OG_TITLE_RE.matcher(body);
+        if (og.find()) {
+            String t = FileNameUtil.cleanTitle(decodeEntities(og.group(1)), pageUrl);
+            if (t.length() > 0) return t;
+        }
+        Matcher ogr = OG_TITLE_REV_RE.matcher(body);
+        if (ogr.find()) {
+            String t = FileNameUtil.cleanTitle(decodeEntities(ogr.group(1)), pageUrl);
+            if (t.length() > 0) return t;
+        }
+        Matcher mt = PAGE_TITLE_RE.matcher(body);
+        if (mt.find()) return FileNameUtil.cleanTitle(decodeEntities(mt.group(1)), pageUrl);
+        return "";
+    }
+
     private static void parseBody(String body, String pageUrl, String cookie, Result r) {
+        if (r.pageTitle.length() == 0) r.pageTitle = extractPageTitle(body, pageUrl);
         CandidateSet media = new CandidateSet();
         CandidateSet hls = new CandidateSet();
 
@@ -640,6 +667,50 @@ public class Sniffer {
                 .replace("\\u0026", "&").replace("\\u002F", "/").replace("\\u002f", "/");
     }
 
+    /**
+     * 链接修复入口：处理复制/网页里常见的畸形链接。
+     * 只做“还原”，不猜被截断后丢掉的参数；丢参数的链接只能重抓原页。
+     */
+    public static String repairUrl(String raw, String base) {
+        if (raw == null) return null;
+        String u = raw;
+        u = u.replace("\uFEFF", "").replace("\u200B", "").replace("\u200C", "")
+                .replace("\u200D", "").replace("\r", "").replace("\n", "")
+                .replace("\t", "");
+        u = u.trim();
+        // 复制时常把整条 URL 包在引号/反引号里
+        while (u.length() >= 2) {
+            char a = u.charAt(0), z = u.charAt(u.length() - 1);
+            if ((a == '"' && z == '"') || (a == '\'' && z == '\'')
+                    || (a == '`' && z == '`') || (a == '“' && z == '”')) {
+                u = u.substring(1, u.length() - 1).trim();
+            } else break;
+        }
+        u = clean(decodeEntities(unescape(u)));
+        u = u.replace("&#58;", ":").replace("&#x3a;", ":").replace("&#x3A;", ":")
+                .replace("&#38;", "&").replace("&#x26;", "&");
+        // 有些页面把整条 URL 做了 2~3 层 URL 编码
+        for (int i = 0; i < 3; i++) {
+            String low = u.toLowerCase();
+            if (!(low.startsWith("http%3a%2f%2f") || low.startsWith("https%3a%2f%2f"))) break;
+            try {
+                String d = java.net.URLDecoder.decode(u, "UTF-8");
+                if (d.equals(u)) break;
+                u = d;
+            } catch (Exception ignored) {
+                break;
+            }
+        }
+        // 行内空格通常是复制折行留下的；只在 URL 里转义，不破坏查询参数
+        if (u.indexOf(' ') >= 0) u = u.replace(" ", "%20");
+        if (u.startsWith("www.")) u = "https://" + u;
+        if (u.length() > 1 && u.startsWith("/") && !u.startsWith("//")) {
+            // /path 这种没有域名的相对路径交给 normalize 按页面地址补全
+            if (base == null || base.length() == 0) return null;
+        }
+        return normalize(u, base);
+    }
+
     private static String normalize(String u, String base) {
         if (u == null) return null;
         u = u.trim().replace("\\/", "/");
@@ -652,7 +723,7 @@ public class Sniffer {
             } catch (Exception ignored) {
             }
         }
-        if (!u.startsWith("http")) {
+        if (!u.regionMatches(true, 0, "http", 0, 4)) {
             try {
                 u = new URL(new URL(base), u).toString();
             } catch (Exception ignored) {
@@ -739,6 +810,7 @@ public class Sniffer {
     public static class PageResult {
         public final java.util.List<String> links = new java.util.ArrayList<>();
         public String pageUrl = "";
+        public String pageTitle = "";
         public String cookie = "";
         public String error = "";
         public boolean sawHtml;
@@ -850,6 +922,7 @@ public class Sniffer {
         pr.cookie = jar.toString();
         pr.sawHtml = true;
         body = unescape(body);
+        pr.pageTitle = extractPageTitle(body, url);
         java.util.LinkedHashMap<String, Boolean> found = new java.util.LinkedHashMap<>();
         Matcher m = LINK_ATTR_RE.matcher(body);
         while (m.find() && found.size() < limit * 4) {

@@ -5,12 +5,15 @@
 
 ## 下载最新版
 
-Android 三件套（疾风下载 3.29 / 云匣 1.3.5 / 疾风播放器 1.4.3）见
-[Release v2026.12.02-jifeng-suite](https://github.com/sd147258/jifeng-download/releases/tag/v2026.12.02-jifeng-suite)。
+Android 源码主线已更新到 **疾风下载 3.39**（2026-12-05）。仓库里可直接构建的最新安装包发布仍是
+[Release v2026.12.02-jifeng-suite](https://github.com/sd147258/jifeng-download/releases/tag/v2026.12.02-jifeng-suite)
+的疾风下载 3.29 / 云匣 1.3.5 / 疾风播放器 1.4.3；3.30–3.39 为源码更新，构建方法见 `android/README.md`。
+
+3.39 重点：网页嗅探、原名下载、云匣导入容错、三端分析报告、定时下载/单任务限速/失败自动重试、m3u8 大文件时长修复。
 
 ```
 Windows  多线程分段 · 断点续传 · m3u8 · 磁力(BT) · DHT · FTP · 全局限速
-Android  动态分段 · 断点续传 · 暂停继续 · 边下边播 · m3u8 · 磁力(BT) · DHT · FTP · 通知栏控制
+Android  动态分段 · 断点续传 · 暂停继续 · 边下边播 · m3u8 · 磁力(BT) · DHT · FTP · 通知栏控制 · 网页嗅探 · 原名下载
 ```
 
 ## 功能一览
@@ -28,6 +31,11 @@ Android  动态分段 · 断点续传 · 暂停继续 · 边下边播 · m3u8 ·
 | 边下边播（本地 127.0.0.1 流服务 + Range） | — | ✅ |
 | 链接识别（直链 / 磁力 / 迅雷 / 裸域名 / 平台口令） | ✅ | ✅ |
 | 批量链接、整页抓链接、BT 多文件按目录落盘 | — | ✅ |
+| 内置网页嗅探（WebView 加载 JS 页面、捕获直链、带 Referer/Cookie/UA） | — | ✅ |
+| 网页标题 / `og:title` 原名下载（任务卡、落盘、云匣一致） | — | ✅ |
+| 定时下载 / 单任务限速 / 失败自动重试 | — | ✅ |
+| 云匣导入容错（provider 不可用时回退系统下载目录） | — | ✅ |
+| 三端分析报告（任务、协议、存储、失败原因） | — | ✅ |
 | 同名去重、已完成历史（保留 60 条） | ✅ | ✅ |
 
 "平台口令"（抖音/快手/微博/B站分享文本）只做**识别 + 中文原因提示 + 用浏览器打开**，
@@ -37,8 +45,8 @@ Android  动态分段 · 断点续传 · 暂停继续 · 边下边播 · m3u8 ·
 
 ```
 android/            原生 Android 工程（自写 build-apk.ps1，不用 Gradle）
-  src/com/jifeng/download/    17 个 Java 源文件
-  res/                        布局 / 样式 / 文案
+  src/com/jifeng/download/    23 个 Java 源文件
+  res/                        布局 / 样式 / 文案 / 图标
   test/                       本地测试服务与 JVM 测试
 windows/            Windows 版（Python 标准库）
   app.py engine.py bt.py dht.py ftp.py sniffer.py
@@ -68,6 +76,8 @@ py -3 tools/make_launcher_icons.py            # 生成 5 个密度的 launcher �
 powershell -ExecutionPolicy Bypass -File build-apk.ps1
 # 产物：dist/JifengDownload.apk
 ```
+
+`android/jni/` 放自备的 `libffmpeg.so` / `libc++_shared.so`；该目录和 APK 都不进仓库，缺失时构建脚本会跳过 JNI 注入，HLS 转封装会自动回退到 `MediaExtractor`。
 
 签名口令走环境变量 `JIFENG_KS_PASS`（不填就用本地 dev 口令，仅供自用安装；上架请用自己的 keystore）。
 仓库里**不包含**任何签名私钥。
