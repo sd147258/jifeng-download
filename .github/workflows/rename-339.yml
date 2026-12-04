@@ -1,0 +1,25 @@
+name: rename-339
+on:
+  push:
+    paths:
+      - .github/workflows/rename-339.yml
+permissions:
+  contents: write
+jobs:
+  rename:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rename APK asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/v2026.12.05-jifeng-3.39" --jq '.assets[] | select(.name == "_3.39.apk") | .id' | head -1)
+          test -n "$asset_id"
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" -f name="JifengDownload_3.39.apk"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/workflows/rename-339.yml
+          git commit -m "ci: remove one-off rename workflow"
+          git push origin HEAD:main
