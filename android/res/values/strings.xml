@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">疾风下载</string>
-    <string name="subtitle">原名下载 · 网页嗅探 · 分析报告</string>
+    <string name="subtitle">报告校准 · 云匣容错 · 原名下载</string>
     <string name="hint_url">粘贴直链 / 磁力链 / 分享文案，一次多条也可以</string>
     <string name="paste">粘贴</string>
     <string name="download">下载</string>

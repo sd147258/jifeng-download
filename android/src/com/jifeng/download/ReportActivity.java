@@ -40,6 +40,7 @@ public class ReportActivity extends Activity {
     private ProgressBar loading;
     private TextView loadingText;
     private TextView refresh;
+    private String cloudError = "";
     private int bg, panel, panel2, line, text, dim, teal, red, amber;
 
     @Override
@@ -224,6 +225,7 @@ public class ReportActivity extends Activity {
 
         List<CloudFile> cloud = queryCloudFiles();
         d.cloudReadable = cloud != null;
+        d.cloudError = cloudError;
         d.cloudFileCount = cloud == null ? 0 : cloud.size();
         long cloudSize = 0;
         List<CloudFile> mediaFiles = new ArrayList<>();
@@ -275,14 +277,19 @@ public class ReportActivity extends Activity {
         }
 
         long totalDuration = 0;
+        long timedBytes = 0;
         long bitrateSum = 0;
         int bitrateN = 0;
         int unknownDuration = 0;
         int uhd = 0, fhd = 0, hd = 0, sd = 0;
         Map<String, Integer> codecs = new HashMap<>();
         for (Media m : medias) {
-            if (m.durationMs <= 0) unknownDuration++;
-            else totalDuration += m.durationMs;
+            if (m.durationMs <= 0) {
+                unknownDuration++;
+            } else {
+                totalDuration += m.durationMs;
+                timedBytes += Math.max(0, m.size);
+            }
             if (m.bitrate > 0) {
                 bitrateSum += m.bitrate;
                 bitrateN++;
@@ -298,11 +305,19 @@ public class ReportActivity extends Activity {
             codecs.put(codec, (codecs.get(codec) == null ? 0 : codecs.get(codec)) + 1);
         }
 
+        String avgBitrate = "未知";
+        if (timedBytes > 0 && totalDuration > 0) {
+            // 按总大小 / 总时长算加权码率，避免个别高码率文件把平均值拉高。
+            avgBitrate = formatBitrate(timedBytes * 8L * 1000L / totalDuration);
+        } else if (bitrateN > 0) {
+            avgBitrate = formatBitrate(bitrateSum / bitrateN) + "（近似）";
+        }
+
         d.mediaRows.add(new String[]{"媒体文件", "视频 " + videoCount + " 个 · 音频 " + audioCount + " 个"});
-        d.mediaRows.add(new String[]{"已读取时长", medias.size() + " / " + mediaFiles.size()
-                + (mediaFiles.size() > probeLimit ? "（最多前 " + probeLimit + " 个）" : "")});
+        d.mediaRows.add(new String[]{"已读取媒体", medias.size() + " / " + probeSource.size()
+                + (probeSource.size() > probeLimit ? "（最多前 " + probeLimit + " 个）" : "")});
         d.mediaRows.add(new String[]{"视频总时长", totalDuration > 0 ? formatDuration(totalDuration) : "读不到"});
-        d.mediaRows.add(new String[]{"平均码率", bitrateN > 0 ? formatBitrate(bitrateSum / bitrateN) : "未知"});
+        d.mediaRows.add(new String[]{"平均码率", avgBitrate});
         d.mediaRows.add(new String[]{"分辨率", "4K " + uhd + " · 1080P " + fhd + " · 720P " + hd + " · 其他 " + sd});
         String codecText = topKeys(codecs, 3);
         d.mediaRows.add(new String[]{"编码", codecText.isEmpty() ? "未知" : codecText});
@@ -310,7 +325,8 @@ public class ReportActivity extends Activity {
             d.mediaRows.add(new String[]{"读不到时长", unknownDuration + " 个（可能是旧 TS 或转封装失败）"});
         }
         if (!d.cloudReadable) {
-            d.mediaRows.add(new String[]{"云匣", "读取入口不可用，只统计下载器残留文件"});
+            String why = d.cloudError == null || d.cloudError.isEmpty() ? "云匣读取失败" : d.cloudError;
+            d.mediaRows.add(new String[]{"云匣", why + "，只统计下载器残留"});
         }
 
         File dir = downloadDir();
@@ -322,7 +338,7 @@ public class ReportActivity extends Activity {
         } catch (Exception ignored) {}
         long used = totalSpace - freeSpace;
         int usedPct = totalSpace > 0 ? (int) (used * 100 / totalSpace) : 0;
-        d.storageRows.add(new String[]{"云匣文件", d.cloudReadable ? d.cloudFileCount + " 个 · " + formatSize(cloudSize) : "读取不到"});
+        d.storageRows.add(new String[]{"云匣文件", d.cloudReadable ? d.cloudFileCount + " 个 · " + formatSize(cloudSize) : "读取失败"});
         d.storageRows.add(new String[]{"下载器残留", formatSize(d.localSize)});
         d.storageRows.add(new String[]{"设备空间", formatSize(used) + " / " + formatSize(totalSpace) + "（" + usedPct + "%）"});
         d.storageRows.add(new String[]{"剩余空间", formatSize(freeSpace)});
@@ -355,9 +371,13 @@ public class ReportActivity extends Activity {
         if (error > 0) {
             d.tips.add("有 " + error + " 个任务失败" + (topError == null ? "" : "，最常见是「" + topError + "」") + "。先检查链接是否需要登录或已失效。");
         }
-        if (mediaFiles.isEmpty()) {
+        if (!d.cloudReadable) {
+            String why = d.cloudError == null || d.cloudError.isEmpty() ? "云匣读取失败" : d.cloudError;
+            d.tips.add("云匣读取失败（" + why + "），无法判断云匣里是否有视频；当前只分析下载器残留。检查云匣是否安装并被系统启用，或升级云匣后刷新。");
+        } else if (mediaFiles.isEmpty()) {
             d.tips.add("云匣里还没有可分析的视频。已下好的旧文件如果显示 0:00，需要重新下载，3.37 才会重新转封装。");
-        } else if (unknownDuration > 0) {
+        }
+        if (unknownDuration > 0) {
             d.tips.add(unknownDuration + " 个视频读不到时长，优先怀疑旧 TS 或旧的转封装成品；重新下载会走 ffmpeg。");
         }
         if (totalDuration > 0 && medias.size() > 0) {
@@ -370,9 +390,6 @@ public class ReportActivity extends Activity {
         }
         if (dupGroups > 0) {
             d.tips.add("检测到 " + dupGroups + " 组同尺寸文件，最多可释放 " + formatSize(dupWaste) + "；这是按大小估算，未做内容校验。");
-        }
-        if (!d.cloudReadable && done > 0) {
-            d.tips.add("任务已完成但云匣读取入口不可用，媒体分析只能看下载器残留；安装/升级云匣后再刷新。");
         }
         if (d.tips.isEmpty()) {
             d.tips.add("未发现明显异常。新的下载完成后点右上角刷新，报告会重新扫描。");
@@ -616,13 +633,17 @@ public class ReportActivity extends Activity {
     }
 
     private List<CloudFile> queryCloudFiles() {
+        cloudError = "";
         List<CloudFile> out = new ArrayList<>();
         Cursor c = null;
         try {
             ContentResolver cr = getContentResolver();
             Uri uri = Uri.parse("content://com.yunxia.cloudbox.player/list?rel=&recursive=1");
             c = cr.query(uri, null, null, null, null);
-            if (c == null) return null;
+            if (c == null) {
+                cloudError = "云匣没有返回数据";
+                return null;
+            }
             int iName = c.getColumnIndex("name");
             int iRel = c.getColumnIndex("rel");
             int iDir = c.getColumnIndex("is_dir");
@@ -640,11 +661,22 @@ public class ReportActivity extends Activity {
                 if (f.rel != null && !f.rel.isEmpty()) out.add(f);
             }
         } catch (Throwable e) {
+            cloudError = cloudErrorText(e);
             return null;
         } finally {
             if (c != null) c.close();
         }
         return out;
+    }
+
+    private String cloudErrorText(Throwable e) {
+        String msg = e.getMessage() == null ? "" : e.getMessage();
+        if (e instanceof SecurityException || msg.contains("Permission")) return "云匣拒绝读取";
+        if (e instanceof IllegalArgumentException
+                || msg.contains("Unknown URL") || msg.contains("provider")) {
+            return "云匣未安装或读取接口不可用";
+        }
+        return "云匣读取异常（" + e.getClass().getSimpleName() + "）";
     }
 
     private Media probeCloud(CloudFile f) {
@@ -762,6 +794,7 @@ public class ReportActivity extends Activity {
         String heroSub = "";
         String stamp = "";
         boolean cloudReadable;
+        String cloudError;
         int cloudFileCount;
         long cloudSize;
         long localSize;

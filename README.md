@@ -5,13 +5,13 @@
 
 ## 下载最新版
 
-Android 最新安装包：**疾风下载 3.39**，见
-[Release v2026.12.05-jifeng-3.39](https://github.com/sd147258/jifeng-download/releases/tag/v2026.12.05-jifeng-3.39)。
+Android 最新安装包：**疾风下载 3.40**，见
+[Release v2026.12.05-jifeng-3.40](https://github.com/sd147258/jifeng-download/releases/tag/v2026.12.05-jifeng-3.40)。
 
 云匣 1.3.5 / 疾风播放器 1.4.3 仍见
 [Release v2026.12.02-jifeng-suite](https://github.com/sd147258/jifeng-download/releases/tag/v2026.12.02-jifeng-suite)。
 
-3.39 重点：网页嗅探、原名下载、云匣导入容错、三端分析报告、定时下载/单任务限速/失败自动重试、m3u8 大文件时长修复。
+3.40 重点：分析报告口径校准（已读取媒体、加权码率、云匣失败提示）；3.39 重点：网页嗅探、原名下载、云匣导入容错、三端分析报告、定时下载/单任务限速/失败自动重试、m3u8 大文件时长修复。
 
 ```
 Windows  多线程分段 · 断点续传 · m3u8 · 磁力(BT) · DHT · FTP · 全局限速

@@ -1,7 +1,14 @@
 # 疾风下载（Android 端）
 
 多线程分段、断点续传的下载管理器；支持把网页 / 分享链接直接解码成可下载的媒体地址。
-包名 `com.jifeng.download`，当前版本 **versionCode 59 / versionName 3.39**。
+包名 `com.jifeng.download`，当前版本 **versionCode 60 / versionName 3.40**。
+
+## v3.40 分析报告口径修复（2026-12-05）
+
+- **已读取媒体**：云匣不可读、回退扫描下载器本地文件时，分母改用本地实际文件数，不再出现「13 / 0」这种明显错误。
+- **平均码率**：从「每个文件码率直接平均」改为「总大小 / 总时长」加权，避免个别高码率文件把整体数值拉高；2 个测试文件合计 0:52，实测显示 1.2 Mbps。
+- **云匣读取失败**：区分「没有返回数据」「拒绝读取」「未安装或接口不可用」，并明确提示无法判断云匣内容，不再同时误报「云匣里还没有视频」。
+- **实测**：禁用云匣后，本地 2 个文件显示「已读取媒体 2 / 2」；恢复云匣后，报告恢复显示云匣 34 个媒体、22 / 34 可读、平均码率 5.2 Mbps。
 
 ## v3.39 云匣导入容错（2026-12-05）
 
@@ -120,11 +127,8 @@
 
 ### 构建 APK（无 Gradle，命令行直出）
 
-前置：Android SDK build-tools 34、JDK 17、Python 3 + Pillow。脚本默认读 `ANDROID_SDK_ROOT` / `JAVA_HOME`，也可以用环境变量覆盖。
-
 ```powershell
 cd android
-py -3 tools/make_launcher_icons.py
 powershell -ExecutionPolicy Bypass -File build-apk.ps1
 ```
 
@@ -133,9 +137,7 @@ powershell -ExecutionPolicy Bypass -File build-apk.ps1
 - `dist\JifengDownload.apk`
 - `dist\疾风下载.apk`（同名中文副本，字节数 / MD5 与英文包一致）
 
-`jni/` 放自备的 `libffmpeg.so` / `libc++_shared.so`（不入库）；没有该目录时脚本跳过 JNI 注入，HLS 转封装自动回退到 `MediaExtractor`。
-
-签名：`jifeng.keystore`，alias `jifeng`；口令读环境变量 `JIFENG_KS_PASS`（不填用本地 dev 口令），构建脚本末尾自动执行 `apksigner verify` 并核对双副本字节数。
+签名：`jifeng.keystore`，alias `jifeng`；构建脚本末尾自动执行 `apksigner verify` 并核对双副本字节数。
 
 ### 桌面 JVM 测试（不依赖 Android 设备）
 
