@@ -5,9 +5,11 @@
 
 ## 下载最新版
 
-Android 源码主线已更新到 **疾风下载 3.39**（2026-12-05）。仓库里可直接构建的最新安装包发布仍是
-[Release v2026.12.02-jifeng-suite](https://github.com/sd147258/jifeng-download/releases/tag/v2026.12.02-jifeng-suite)
-的疾风下载 3.29 / 云匣 1.3.5 / 疾风播放器 1.4.3；3.30–3.39 为源码更新，构建方法见 `android/README.md`。
+Android 最新安装包：**疾风下载 3.39**，见
+[Release v2026.12.05-jifeng-3.39](https://github.com/sd147258/jifeng-download/releases/tag/v2026.12.05-jifeng-3.39)。
+
+云匣 1.3.5 / 疾风播放器 1.4.3 仍见
+[Release v2026.12.02-jifeng-suite](https://github.com/sd147258/jifeng-download/releases/tag/v2026.12.02-jifeng-suite)。
 
 3.39 重点：网页嗅探、原名下载、云匣导入容错、三端分析报告、定时下载/单任务限速/失败自动重试、m3u8 大文件时长修复。
 

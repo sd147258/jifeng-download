@@ -1,8 +1,9 @@
-# 源码更新 疾风下载 3.39（2026-12-05）
+# 疾风下载 3.39（2026-12-05）
 
-本次为 **源码更新**，不是新的 APK Release。仓库最新可安装的 Release 仍是
-`v2026.12.02-jifeng-suite`（疾风下载 3.29 / 云匣 1.3.5 / 疾风播放器 1.4.3）。
-3.37–3.39 的 Android 源码已合入 `android/`，需要安装包时按 `android/README.md` 自行构建。
+本次发布 **疾风下载 3.39 APK**：
+[下载 JifengDownload_3.39.apk](https://github.com/sd147258/jifeng-download/releases/download/v2026.12.05-jifeng-3.39/JifengDownload_3.39.apk)
+· 46,766,163 B · SHA-256 `815CB05C1CEF89AAE6AD4E379C07B583A25A00F680B62DA8D2C2693F4AD337F3`。
+3.37–3.39 的 Android 源码均已合入 `android/`。
 
 ## 疾风下载 3.39
 
