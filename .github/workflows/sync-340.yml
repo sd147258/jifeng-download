@@ -1,0 +1,55 @@
+name: sync-340
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply 3.40 source archive
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 120 -o /tmp/repo-340.zip 'https://aka.doubaocdn.com/s/YrBZR3kCQP'
+          mkdir -p /tmp/repo-340
+          unzip -q /tmp/repo-340.zip -d /tmp/repo-340
+          rsync -a --delete --exclude='.git' --exclude='.github' /tmp/repo-340/ .
+          rm -rf .github
+          git config user.name 'Jifeng Builder'
+          git config user.email 'builder@local'
+          git add -A
+          git commit -m 'feat: Jifeng Download 3.40 report metrics fixes'
+          git push origin main
+
+      - name: Create 3.40 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG='v2026.12.05-jifeng-3.40'
+          curl -fsSL --max-time 180 -o /tmp/JifengDownload_3.40.apk 'https://aka.doubaocdn.com/s/fF2c2kt7zK'
+          test "$(stat -c%s /tmp/JifengDownload_3.40.apk)" = '46766163'
+          cat > /tmp/notes-340.md <<'EOF'
+          本次发布 **疾风下载 3.40 APK**。
+
+          ## 分析报告口径修复
+
+          - **已读取媒体**：云匣不可读、回退扫描下载器本地文件时，分母改用本地实际文件数，不再出现「13 / 0」。
+          - **平均码率**：改为按「总大小 / 总时长」加权，避免个别高码率文件把整体数值拉高；2 个测试文件合计 0:52，实测显示 1.2 Mbps。
+          - **云匣读取失败**：区分「没有返回数据」「拒绝读取」「未安装或接口不可用」，明确提示无法判断云匣内容，不再同时误报「云匣里还没有视频」。
+          - **实测**：禁用云匣后，本地 2 个文件显示「已读取媒体 2 / 2」；恢复云匣后，报告恢复显示 34 个媒体、22 / 34 可读、平均码率 5.2 Mbps。
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" /tmp/JifengDownload_3.40.apk --clobber
+          else
+            gh release create "$TAG" --target "$(git rev-parse HEAD)" --title '疾风下载 3.40（报告校准）' --notes-file /tmp/notes-340.md
+            gh release upload "$TAG" /tmp/JifengDownload_3.40.apk
+          fi
