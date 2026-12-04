@@ -1,0 +1,28 @@
+name: sync-339
+on:
+  push:
+    paths:
+      - .github/workflows/sync-339.yml
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply source archive
+        run: |
+          set -euo pipefail
+          curl -L --fail --retry 5 -o /tmp/repo.zip "https://aka.doubaocdn.com/s/3zJ9sVyCjU"
+          rm -rf /tmp/repo339 && mkdir -p /tmp/repo339
+          unzip -q /tmp/repo.zip -d /tmp/repo339
+          rsync -a --delete --exclude=.git --exclude=.github /tmp/repo339/ ./
+          rm -f .github/workflows/sync-339.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
+          git commit -m "chore: sync Jifeng Download 3.39 source"
+          git push origin HEAD:main
